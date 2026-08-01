@@ -1,0 +1,463 @@
+<?php
+// app/Services/PayoutService.php
+
+namespace App\Services;
+
+use App\Models\BlockchainTransaction;
+use App\Models\MainWallet;
+use App\Models\Merchant;
+use App\Models\MerchantSettlementWallet;
+use App\Models\NonceTracker;
+use App\Models\Payout;
+use App\Models\SettlementWalletLedger;
+use App\Models\SystemSetting;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+class PayoutService
+{
+    public function __construct(
+        private TatumService        $tatum,
+        private WalletService       $walletService,
+        private WebhookService      $webhook,
+        private NotificationService $notification
+    ) {}
+
+    // ─── Create Payout Request ────────────────────────────────
+
+    public function createPayout(
+        Merchant $merchant,
+        array    $data,
+        bool     $twoFaVerified = false
+    ): Payout {
+        $currency      = $data['currency'];
+        $amountStr     = MoneyService::formatToDecimals(
+            (string) $data['amount'],
+            $currency === 'USDT' ? 6 : 2
+        );
+        $settings      = $merchant->payoutSettings;
+
+        // Validate limits
+        [$valid, $error] = $settings->isWithinLimits($currency, $amountStr);
+        if (!$valid) {
+            throw new \InvalidArgumentException($error);
+        }
+
+        // Check daily limit
+        $this->checkDailyLimit($merchant, $currency, $amountStr);
+
+        // $requiresApproval = $settings->requiresApproval($currency, $amountStr);
+        // No manual approval — all payouts auto-approved
+        $requiresApproval = false;
+
+        // FIX: All logic inside single transaction
+        //      Previous code had unreachable auto-process block after return
+        $payout = DB::transaction(function () use (
+            $merchant, $data, $currency, $amountStr,
+            $requiresApproval, $twoFaVerified
+        ) {
+            $wallet = MerchantSettlementWallet::where('merchant_id', $merchant->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (!$wallet->hasAvailableBalance($currency, $amountStr)) {
+                throw new \InvalidArgumentException(
+                    "Insufficient {$currency} balance. " .
+                    "Available: " . $wallet->getAvailable($currency)
+                );
+            }
+
+            // Calculate gas fee for USDT
+            $gasFee    = MoneyService::formatToDecimals('0', 6);
+            $netAmount = $amountStr;
+
+            if ($currency === 'USDT' && !empty($data['chain'])) {
+                $gasFee    = MoneyService::formatToDecimals(
+                    (string) $this->walletService->calculateGasFee($data['chain']),
+                    6
+                );
+                $netAmount = MoneyService::sub($amountStr, $gasFee, 6);
+
+                if (bccomp($netAmount, '0', 6) <= 0) {
+                    throw new \InvalidArgumentException(
+                        'Amount too small after gas fee deduction'
+                    );
+                }
+            }
+
+            $payout = Payout::create([
+                'uuid'                  => Str::uuid(),
+                'merchant_id'           => $merchant->id,
+                'initiated_by'          => 'merchant',
+                'currency'              => $currency,
+                'gross_amount'          => $amountStr,
+                'gas_fee'               => $gasFee,
+                'net_amount'            => $netAmount,
+                'chain'                 => $data['chain'] ?? null,
+                'to_wallet_address'     => $data['wallet_address'] ?? null,
+                'withdrawal_address_id' => $data['withdrawal_address_id'] ?? null,
+                'from_main_wallet_id'   => $data['main_wallet_id'] ?? null,
+                'bank_account_id'       => $data['bank_account_id'] ?? null,
+                'status'                => $requiresApproval ? 'pending' : 'approved',
+                'requires_approval'     => $requiresApproval,
+                'approved_at'           => $requiresApproval ? null : now(),
+                'two_fa_verified'       => $twoFaVerified,
+                'two_fa_verified_at'    => $twoFaVerified ? now() : null,
+            ]);
+
+            $this->lockBalance($wallet, $currency, $amountStr, $payout->id);
+
+            return $payout;
+        });
+
+        // FIX: Process AFTER transaction commits (was unreachable before)
+        if (!$requiresApproval) {
+            $this->processPayout($payout->fresh());
+        }
+
+        return $payout;
+    }
+
+    // ─── Process Payout ───────────────────────────────────────
+
+    public function processPayout(Payout $payout): void
+    {
+        if ($payout->currency === 'USDT') {
+            $this->processUsdtPayout($payout);
+        }
+        // INR payout: Phase 2
+    }
+
+    // ─── Process USDT Payout ──────────────────────────────────
+
+    private function processUsdtPayout(Payout $payout): void
+    {
+        try {
+            $mainWallet = MainWallet::findOrFail($payout->from_main_wallet_id);
+
+            $nonce = null;
+            if (in_array($payout->chain, ['BEP20', 'ERC20'])) {
+                $nonce = NonceTracker::getNextNonce(
+                    $mainWallet->address,
+                    $payout->chain
+                );
+            }
+
+            $fee = [];
+            if (in_array($payout->chain, ['BEP20', 'ERC20'])) {
+                $fee = $this->tatum->estimateEvmTokenFee(
+                    $payout->chain,
+                    $mainWallet->address,
+                    $payout->to_wallet_address,
+                    MoneyService::formatToDecimals($payout->net_amount, 6)
+                );
+            }
+
+            $txRef = $this->tatum->sendUsdt(
+                chain:       $payout->chain,
+                toAddress:   $payout->to_wallet_address,
+                amount:      MoneyService::formatToDecimals($payout->net_amount, 6),
+                signatureId: $mainWallet->tatum_signature_id,
+                nonce:       $nonce,
+                hdIndex:     null,
+                fee:         $fee,
+                feeLimit:    100
+            );
+
+            DB::transaction(function () use ($payout, $mainWallet, $txRef) {
+                BlockchainTransaction::create([
+                    'uuid'                   => Str::uuid(),
+                    'payout_id'              => $payout->id,
+                    'merchant_id'            => $payout->merchant_id,
+                    'tx_type'                => 'payout_to_merchant',
+                    'chain'                  => $payout->chain,
+                    'token'                  => 'USDT',
+                    'from_address'           => $mainWallet->address,
+                    'to_address'             => $payout->to_wallet_address,
+                    'amount'                 => MoneyService::formatToDecimals($payout->net_amount, 6),
+                    'kms_tx_ref'             => $txRef,
+                    'tx_hash'                => null,
+                    'required_confirmations' => $this->walletService
+                        ->getRequiredConfirmations($payout->chain),
+                    'status' => 'broadcasting',
+                ]);
+
+                $payout->update(['status' => 'in_transit']);
+                $mainWallet->increment('pending_payout_count');
+            });
+
+            Log::info('USDT payout sent to KMS queue', [
+                'payout_id' => $payout->uuid,
+                'tx_ref'    => $txRef,
+                'amount'    => $payout->net_amount,
+            ]);
+
+        } catch (\Exception $e) {
+            Log::error('USDT payout failed: ' . $e->getMessage(), [
+                'payout_id' => $payout->id,
+            ]);
+
+            // FIX: Atomic retry increment
+            $updated = Payout::where('id', $payout->id)
+                ->whereRaw('retry_count < max_retries')
+                ->update([
+                    'status'         => 'failed',
+                    'failure_reason' => $e->getMessage(),
+                    'retry_count'    => DB::raw('retry_count + 1'),
+                    'next_retry_at'  => now()->addMinutes(
+                        SystemSetting::get('payout_retry_delay_minutes', 30)
+                    ),
+                ]);
+
+            if (!$updated) {
+                // Max retries reached — reverse
+                $this->reversePayout($payout->fresh(), $e->getMessage());
+            }
+        }
+    }
+
+    // ─── Complete Payout ──────────────────────────────────────
+
+    public function completePayout(Payout $payout, string $txHash): void
+    {
+        DB::transaction(function () use ($payout, $txHash) {
+
+            $wallet = MerchantSettlementWallet::where('merchant_id', $payout->merchant_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+            if (!in_array($payout->currency, ['USDT', 'INR'])) {
+                throw new \InvalidArgumentException("Invalid currency: {$payout->currency}");
+            }
+            $currency       = strtolower($payout->currency);
+            $lockedField    = "{$currency}_locked";
+            $withdrawnField = "{$currency}_total_withdrawn";
+            $decimals       = $payout->currency === 'USDT' ? 6 : 2;
+
+            $lockedBefore = MoneyService::formatToDecimals($wallet->$lockedField, $decimals);
+            $balanceAfter = MoneyService::sub($lockedBefore, $payout->gross_amount, $decimals);
+            
+            // FIX: Raw DB for precision
+            DB::statement(
+                "UPDATE merchant_settlement_wallets
+                 SET {$lockedField} = {$lockedField} - ?,
+                     {$withdrawnField} = {$withdrawnField} + ?
+                 WHERE merchant_id = ?",
+                [$payout->gross_amount, $payout->gross_amount, $payout->merchant_id]
+            );
+
+            SettlementWalletLedger::create([
+                'merchant_id'    => $payout->merchant_id,
+                'currency'       => strtoupper($payout->currency),
+                'entry_type'     => 'debit_payout_complete',
+                'amount'         => MoneyService::formatToDecimals($payout->gross_amount, $decimals),
+                'balance_before' => $lockedBefore,
+                'balance_after'  => $balanceAfter,
+                'reference_type' => 'payout',
+                'reference_id'   => $payout->id,
+                'reference_uuid' => $payout->uuid,
+                'description'    => "Payout completed — {$payout->currency} sent on chain",
+                'created_by'     => 'system',
+            ]);
+
+            $payout->update([
+                'status'       => 'completed',
+                'completed_at' => now(),
+            ]);
+
+            BlockchainTransaction::where('payout_id', $payout->id)
+                ->whereIn('status', ['broadcasting', 'confirming'])
+                ->update([
+                    'tx_hash'      => $txHash,
+                    'status'       => 'confirmed',
+                    'confirmed_at' => now(),
+                ]);
+
+            if ($payout->from_main_wallet_id) {
+                $mainWallet = MainWallet::find($payout->from_main_wallet_id);
+                if ($mainWallet) {
+                    $mainWallet->decrement('pending_payout_count');
+                    DB::statement(
+                        'UPDATE main_wallets
+                         SET cached_usdt_balance = cached_usdt_balance - ?
+                         WHERE id = ?',
+                        [$payout->net_amount, $mainWallet->id]
+                    );
+                }
+            }
+        });
+
+        $this->webhook->dispatch($payout->merchant_id, 'payout.completed', [
+            'payout_id'   => $payout->uuid,
+            'currency'    => $payout->currency,
+            'amount'      => MoneyService::formatToDecimals(
+                $payout->net_amount,
+                $payout->currency === 'USDT' ? 6 : 2
+            ),
+            'destination' => $payout->to_wallet_address,
+            'tx_hash'     => $txHash,
+        ]);
+
+        $this->notification->send(
+            $payout->merchant_id,
+            'payout_completed',
+            "Withdrawal of {$payout->gross_amount} {$payout->currency} completed"
+        );
+    }
+
+    // ─── Reverse Payout ───────────────────────────────────────
+
+    public function reversePayout(Payout $payout, string $reason): void
+    {
+        DB::transaction(function () use ($payout, $reason) {
+
+            $wallet = MerchantSettlementWallet::where('merchant_id', $payout->merchant_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $currency    = strtolower($payout->currency);
+            $lockedField = "{$currency}_locked";
+            $availField  = "{$currency}_available";
+            $decimals    = $payout->currency === 'USDT' ? 6 : 2;
+
+            $balanceBefore = MoneyService::formatToDecimals($wallet->$availField, $decimals);
+            $balanceAfter  = MoneyService::add(
+                $balanceBefore,
+                (string) $payout->gross_amount,
+                $decimals
+            );
+
+            // FIX: Raw DB for precision
+            DB::statement(
+                "UPDATE merchant_settlement_wallets
+                 SET {$lockedField} = {$lockedField} - ?,
+                     {$availField} = {$availField} + ?
+                 WHERE merchant_id = ?",
+                [$payout->gross_amount, $payout->gross_amount, $payout->merchant_id]
+            );
+
+            SettlementWalletLedger::create([
+                'merchant_id'    => $payout->merchant_id,
+                'currency'       => $payout->currency,
+                'entry_type'     => 'credit_payout_reversal',
+                'amount'         => MoneyService::formatToDecimals($payout->gross_amount, $decimals),
+                'balance_before' => $balanceBefore,
+                'balance_after'  => $balanceAfter,
+                'reference_type' => 'payout',
+                'reference_id'   => $payout->id,
+                'description'    => "Payout reversal: {$reason}",
+                'created_by'     => 'system',
+            ]);
+
+            $payout->update([
+                'status'         => 'reversed',
+                'failure_reason' => $reason,
+            ]);
+        });
+
+        $this->webhook->dispatch($payout->merchant_id, 'payout.failed', [
+            'payout_id'      => $payout->uuid,
+            'currency'       => $payout->currency,
+            'amount'         => $payout->gross_amount,
+            'failure_reason' => $reason,
+        ]);
+
+        $this->notification->send(
+            $payout->merchant_id,
+            'payout_failed',
+            "Withdrawal of {$payout->gross_amount} {$payout->currency} failed: {$reason}"
+        );
+    }
+
+    // ─── Lock Balance ─────────────────────────────────────────
+
+    private function lockBalance(
+        MerchantSettlementWallet $wallet,
+        string                   $currency,
+        string                   $amount,
+        int                      $payoutId
+    ): void {
+        $currencyLower = strtolower($currency);
+        $availField    = "{$currencyLower}_available";
+        $lockedField   = "{$currencyLower}_locked";
+        $decimals      = $currency === 'USDT' ? 6 : 2;
+
+        $balanceBefore = MoneyService::formatToDecimals($wallet->$availField, $decimals);
+
+        if (bccomp($balanceBefore, $amount, $decimals) < 0) {
+            throw new \InvalidArgumentException(
+                "Insufficient {$currency} balance: available={$balanceBefore}, requested={$amount}"
+            );
+        }
+
+        // FIX: Raw DB for precision
+        DB::statement(
+            "UPDATE merchant_settlement_wallets
+             SET {$availField} = {$availField} - ?,
+                 {$lockedField} = {$lockedField} + ?
+             WHERE merchant_id = ?",
+            [$amount, $amount, $wallet->merchant_id]
+        );
+
+        $wallet->refresh();
+        $balanceAfter = MoneyService::formatToDecimals($wallet->$availField, $decimals);
+
+        SettlementWalletLedger::create([
+            'merchant_id'    => $wallet->merchant_id,
+            'currency'       => strtoupper($currency),
+            'entry_type'     => 'debit_payout_lock',
+            'amount'         => $amount,
+            'balance_before' => $balanceBefore,
+            'balance_after'  => $balanceAfter,
+            'reference_type' => 'payout',
+            'reference_id'   => $payoutId,
+            'description'    => 'Balance locked for withdrawal',
+            'created_by'     => 'system',
+        ]);
+    }
+
+    // ─── Daily Limit Check ────────────────────────────────────
+
+    /**
+     * FIX: Include 'pending' status in daily limit check.
+     *      Previous code excluded pending payouts allowing merchants
+     *      to bypass daily limits by creating multiple pending approvals.
+     */
+    private function checkDailyLimit(
+        Merchant $merchant,
+        string   $currency,
+        string   $amount
+    ): void {
+        $settings   = $merchant->payoutSettings;
+        $limitField = 'daily_limit_' . strtolower($currency);
+        $dailyLimit = MoneyService::formatToDecimals(
+            (string) $settings->$limitField,
+            $currency === 'USDT' ? 6 : 2
+        );
+        $decimals   = $currency === 'USDT' ? 6 : 2;
+
+        $todayTotal = MoneyService::formatToDecimals(
+            (string) Payout::where('merchant_id', $merchant->id)
+                ->where('currency', $currency)
+                ->whereIn('status', [
+                    'pending',    // FIX: include pending
+                    'approved',
+                    'processing',
+                    'in_transit',
+                    'completed',
+                ])
+                ->whereDate('created_at', today())
+                ->sum('gross_amount'),
+            $decimals
+        );
+
+        $newTotal = MoneyService::add($todayTotal, $amount, $decimals);
+
+        if (bccomp($newTotal, $dailyLimit, $decimals) > 0) {
+            throw new \InvalidArgumentException(
+                "Daily {$currency} withdrawal limit of {$dailyLimit} would be exceeded. " .
+                "Already requested today: {$todayTotal}"
+            );
+        }
+    }
+}
