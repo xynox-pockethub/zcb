@@ -33,9 +33,15 @@ class TatumController extends Controller
             ], 403);
         }
 
-        $payload     = $request->json()->all();
-        $txHash      = $payload['txId'] ?? null;
-        $eventType   = $payload['subscriptionType'] ?? 'UNKNOWN';
+        $payload = $request->json()->all();
+        // Enriched v4 templates wrap transfer fields in `data`; retain outer
+        // metadata while normalizing downstream processing to one payload shape.
+        if (isset($payload['data']) && is_array($payload['data'])) {
+            $payload = array_merge($payload, $payload['data']);
+            $payload['_tatum_enriched'] = true;
+        }
+        $txHash = $payload['txId'] ?? $payload['hash'] ?? null;
+        $eventType = $payload['subscriptionType'] ?? 'UNKNOWN';
 
         // Skip mempool events
         if (isset($payload['mempool']) && $payload['mempool'] === true) {
@@ -47,7 +53,7 @@ class TatumController extends Controller
         }
 
         // Feature 3: Accept both ADDRESS_EVENT (USDT) and ADDRESS_TRANSACTION (native)
-        $supportedEventTypes = ['ADDRESS_EVENT', 'ADDRESS_TRANSACTION'];
+        $supportedEventTypes = ['ADDRESS_EVENT', 'ADDRESS_TRANSACTION', 'INCOMING_NATIVE_TX', 'INCOMING_FUNGIBLE_TX'];
         if (!in_array($eventType, $supportedEventTypes)) {
             Log::info('Tatum webhook: unsupported event type', [
                 'event_type' => $eventType,
@@ -70,15 +76,16 @@ class TatumController extends Controller
         }
 
         // Detect chain and token type for logging
-        $chain     = $this->mapChain($payload['chain'] ?? '');
-        $currency  = strtoupper($payload['currency'] ?? '');
+        $chain = $this->mapChain($payload['chain'] ?? '');
+        $currency = strtoupper($payload['currency'] ?? $payload['asset'] ?? '');
         $tokenType = TatumService::isNativeCoin($currency) ? 'native_coin' : 'stablecoin';
 
-        // Determine amount for logging
+        // Legacy templates use amount/address; enriched templates use value/to.
+        $rawAmount = $payload['amount'] ?? $payload['value'] ?? null;
         $amount = null;
-        if (isset($payload['amount'])) {
+        if ($rawAmount !== null) {
             $decimals = $this->getDecimalsForCurrency($currency, $payload['chain'] ?? '');
-            $amount   = MoneyService::formatToDecimals($payload['amount'], $decimals);
+            $amount = MoneyService::formatToDecimals((string) $rawAmount, $decimals);
         }
 
         // Store event — unique constraint on tx_hash catches race conditions
@@ -89,7 +96,7 @@ class TatumController extends Controller
                 'event_type'      => $eventType,
                 'chain'           => $chain,
                 'token_type'      => $tokenType,
-                'address'         => $payload['address'] ?? null,
+                'address'         => $payload['address'] ?? $payload['to'] ?? null,
                 'tx_hash'         => $txHash,
                 'amount'          => $amount,
                 'raw_payload'     => $payload,
@@ -122,10 +129,10 @@ class TatumController extends Controller
     private function mapChain(string $chain): string
     {
         return match (strtoupper($chain)) {
-            'TRON', 'TRX'     => 'TRC20',
-            'BSC', 'BNB'      => 'BEP20',
-            'ETH', 'ETHEREUM' => 'ERC20',
-            default           => $chain,
+            'TRON', 'TRX', 'TRON-MAINNET', 'TRON-TESTNET' => 'TRC20',
+            'BSC', 'BNB', 'BSC-MAINNET', 'BSC-TESTNET' => 'BEP20',
+            'ETH', 'ETHEREUM', 'ETHEREUM-MAINNET', 'ETHEREUM-SEPOLIA' => 'ERC20',
+            default => $chain,
         };
     }
 

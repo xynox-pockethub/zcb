@@ -21,7 +21,8 @@ class PayoutService
         private TatumService        $tatum,
         private WalletService       $walletService,
         private WebhookService      $webhook,
-        private NotificationService $notification
+        private NotificationService $notification,
+        private IndpayService       $indpay
     ) {}
 
     // ─── Create Payout Request ────────────────────────────────
@@ -125,8 +126,11 @@ class PayoutService
     {
         if ($payout->currency === 'USDT') {
             $this->processUsdtPayout($payout);
+            return;
         }
-        // INR payout: Phase 2
+        if ($payout->currency === 'INR') {
+            $this->processIndpayPayout($payout);
+        }
     }
 
     // ─── Process USDT Payout ──────────────────────────────────
@@ -215,6 +219,69 @@ class PayoutService
                 $this->reversePayout($payout->fresh(), $e->getMessage());
             }
         }
+    }
+
+    /** Initiate a locked INR withdrawal through Indpay. It is never completed
+     * until a separate verified payout-status response is received. */
+    private function processIndpayPayout(Payout $payout): void
+    {
+        try {
+            $account = $payout->bankAccount;
+            if (!$account || !$account->is_verified || !$account->is_active) {
+                throw new \RuntimeException('Verified active bank account is required');
+            }
+            $providerOrderId = 'PO' . now()->format('ymdHis') . strtoupper(Str::random(10));
+            $response = $this->indpay->createPayout([
+                'account_no' => decrypt($account->account_number_encrypted),
+                'ifsc_code' => $account->ifsc_code,
+                'mobile_no' => $payout->merchant->phone ?: '0000000000',
+                'email_id' => $payout->merchant->email,
+                'branch' => $account->branch_name ?: '',
+                'bene_name' => $account->account_holder_name,
+                'bank_name' => $account->bank_name ?: '',
+                'transferType' => 'IMPS',
+                'remark' => 'Platform INR withdrawal ' . $payout->uuid,
+                'order_id' => $providerOrderId,
+                'amount' => MoneyService::formatToDecimals($payout->net_amount, 2),
+            ]);
+            $status = strtoupper((string) ($response['status'] ?? ''));
+            if (!in_array($status, ['PENDING', 'PROCESSING', 'SUCCESS'], true)) {
+                throw new \RuntimeException('Indpay rejected payout request');
+            }
+            $payout->update([
+                'inr_provider' => 'indpay', 'indpay_order_id' => $providerOrderId,
+                'indpay_txn_id' => $response['txn_id'] ?? null,
+                'indpay_raw_response' => $response,
+                'status' => $status === 'SUCCESS' ? 'processing' : 'in_transit',
+            ]);
+        } catch (\Throwable $e) {
+            $this->reversePayout($payout->fresh(), 'INR provider initiation failed');
+            Log::error('Indpay payout initiation failed', ['payout_id' => $payout->id, 'error' => $e->getMessage()]);
+        }
+    }
+
+    /** Poll Indpay before marking an INR payout completed. */
+    public function verifyIndpayPayout(Payout $payout): Payout
+    {
+        if ($payout->currency !== 'INR' || $payout->inr_provider !== 'indpay' || blank($payout->indpay_order_id)) {
+            throw new \InvalidArgumentException('Not an Indpay INR payout');
+        }
+        if (in_array($payout->status, ['completed', 'reversed', 'rejected'])) return $payout;
+        $response = $this->indpay->payoutStatus($payout->indpay_order_id);
+        $status = strtoupper((string) ($response['status'] ?? ''));
+        if ($status === 'SUCCESS') {
+            $amount = MoneyService::formatToDecimals((string) ($response['amount'] ?? '0'), 2);
+            $expected = MoneyService::formatToDecimals($payout->net_amount, 2);
+            $utr = (string) ($response['utr'] ?? '');
+            if (MoneyService::compare($amount, $expected, 2) !== 0 || blank($utr)) {
+                throw new \RuntimeException('Indpay payout success response has invalid amount or missing UTR');
+            }
+            $payout->update(['indpay_utr' => $utr, 'indpay_raw_response' => $response, 'provider_verified_at' => now()]);
+            $this->completePayout($payout->fresh(), $utr);
+        } elseif ($status === 'FAILED') {
+            $this->reversePayout($payout, 'Indpay marked payout failed');
+        }
+        return $payout->fresh();
     }
 
     // ─── Complete Payout ──────────────────────────────────────

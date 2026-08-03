@@ -182,6 +182,26 @@ class PaymentController extends Controller
         $decimals = $order->getTokenDecimals();
         $isNative = $order->isNativeCoin();
 
+        // INR intent details are normalized platform data. The provider name,
+        // provider order id and raw provider response never leave this API.
+        if ($order->currency === 'INR') {
+            return [
+                'payment_id' => $order->uuid,
+                'order_id' => $order->merchant_order_id,
+                'currency' => 'INR',
+                'status' => $order->status,
+                'amount' => MoneyService::formatToDecimals($order->total_pay_amount, 2),
+                'payment' => [
+                    'type' => 'upi_intent',
+                    'upi_uri' => $order->indpay_upi_uri,
+                    // The UI generates its QR code from this value; do not expose provider qr_url.
+                    'qr_data' => $order->indpay_upi_uri,
+                ],
+                'expires_at' => $order->expires_at,
+                'created_at' => $order->created_at,
+            ];
+        }
+
         $data = [
             'payment_id'      => $order->uuid,
             'order_id'        => $order->merchant_order_id,

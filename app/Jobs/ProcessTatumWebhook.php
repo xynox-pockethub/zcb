@@ -56,7 +56,7 @@ class ProcessTatumWebhook implements ShouldQueue
         $address   = $this->payload['address'] ?? null;
 
         // ── Handle both ADDRESS_EVENT (USDT) and ADDRESS_TRANSACTION (native) ──
-        if (!in_array($eventType, ['ADDRESS_EVENT', 'ADDRESS_TRANSACTION'])) {
+        if (!in_array($eventType, ['ADDRESS_EVENT', 'ADDRESS_TRANSACTION', 'INCOMING_NATIVE_TX', 'INCOMING_FUNGIBLE_TX'])) {
             Log::info('ProcessTatumWebhook: unhandled event type', LogSanitizer::sanitize([
                 'event_id'   => $event->id,
                 'event_type' => $eventType,
@@ -221,7 +221,7 @@ class ProcessTatumWebhook implements ShouldQueue
 
         // ADDRESS_TRANSACTION: derive from chain field
         // (Tatum may not send currency for native transfers)
-        if ($eventType === 'ADDRESS_TRANSACTION') {
+        if (in_array($eventType, ['ADDRESS_TRANSACTION', 'INCOMING_NATIVE_TX'], true)) {
             $nativeFromChain = match ($chain) {
                 'TRON', 'TRX', 'TRON-MAINNET'     => 'TRX',
                 'BSC', 'BNB', 'BSC-MAINNET'        => 'BNB',
@@ -292,9 +292,14 @@ class ProcessTatumWebhook implements ShouldQueue
         int         $decimals,
         TatumService $tatumService
     ): string {
-        $rawAmount = $payload['amount'] ?? '0';
+        $rawAmount = $payload['amount'] ?? $payload['value'] ?? '0';
 
-        // If amount is available directly, format it
+        // Enriched v4 template returns transfer `value` in smallest units.
+        if (($payload['_tatum_enriched'] ?? false) && isset($payload['value'])) {
+            return MoneyService::div((string) $payload['value'], bcpow('10', (string) $decimals, 0), $decimals);
+        }
+
+        // Legacy template returns a human-readable amount.
         if ($rawAmount && $rawAmount !== '0') {
             return MoneyService::formatToDecimals((string) $rawAmount, $decimals);
         }
@@ -323,10 +328,10 @@ class ProcessTatumWebhook implements ShouldQueue
     private function mapChain(string $chain): string
     {
         return match (strtoupper($chain)) {
-            'TRON', 'TRX'     => 'TRC20',
-            'BSC', 'BNB'      => 'BEP20',
-            'ETH', 'ETHEREUM' => 'ERC20',
-            default           => $chain,
+            'TRON', 'TRX', 'TRON-MAINNET', 'TRON-TESTNET' => 'TRC20',
+            'BSC', 'BNB', 'BSC-MAINNET', 'BSC-TESTNET' => 'BEP20',
+            'ETH', 'ETHEREUM', 'ETHEREUM-MAINNET', 'ETHEREUM-SEPOLIA' => 'ERC20',
+            default => $chain,
         };
     }
 

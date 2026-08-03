@@ -10,6 +10,11 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // This migration includes MySQL ENUM alteration. Test database is SQLite.
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // ── credit_batches: add hold tracking ─────────────────
         Schema::table('credit_batches', function (Blueprint $table) {
             $table->decimal('held_amount', 18, 6)
@@ -84,6 +89,10 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         Schema::table('credit_batches', function (Blueprint $table) {
             $table->dropIndex('credit_batches_hold_status_index');
             $table->dropColumn([

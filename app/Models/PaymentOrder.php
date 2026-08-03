@@ -19,8 +19,9 @@ class PaymentOrder extends Model
         'required_confirmations', 'payment_confirmed_at',
         'sweep_status', 'sweep_gas_tx_hash', 'sweep_tx_hash',
         'swept_at', 'sweep_retry_count',
-        'inr_payment_method', 'payu_order_id', 'payu_payment_id',
-        'payu_transaction_id', 'payu_raw_response',
+        'inr_payment_method', 'inr_provider', 'inr_payment_purpose',
+        'payu_order_id', 'payu_payment_id', 'payu_transaction_id', 'payu_raw_response',
+        'indpay_order_id', 'indpay_upi_uri', 'indpay_raw_response', 'indpay_utr', 'provider_verified_at',
         'is_partial', 'partial_shortfall', 'partial_action',
         'partial_decided_at', 'partial_decided_by',
         'is_late_payment', 'late_payment_action',
@@ -54,6 +55,8 @@ class PaymentOrder extends Model
         'expires_at'             => 'datetime',
         'last_callback_at'       => 'datetime',
         'payu_raw_response'      => 'array',
+        'indpay_raw_response'    => 'array',
+        'provider_verified_at'   => 'datetime',
         'metadata'               => 'array',
     ];
 

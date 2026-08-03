@@ -140,12 +140,20 @@ Route::prefix('merchant')->name('merchant.')->group(function () {
                 ->name('show');
         });
 
+        // ── Conversion Deposits ───────────────────────────────
+        Route::post('/conversion-deposits', [\App\Http\Controllers\Merchant\ConversionDepositController::class, 'create'])
+            ->name('merchant.conversion-deposits.create');
+
         // ── Exchange ──────────────────────────────────────────
         Route::prefix('exchange')->name('exchange.')->group(function () {
 
             // GET  /merchant/exchange/rate
             Route::get('/rate', [ExchangeController::class, 'getRate'])
                 ->name('rate');
+
+            // Merchant's own INR deposit for exchange (available to both account types)
+            Route::post('/deposits/inr', [ExchangeController::class, 'createInrDeposit'])
+                ->name('deposits.inr');
 
             // POST /merchant/exchange/convert
             Route::post('/convert', [ExchangeController::class, 'convert'])

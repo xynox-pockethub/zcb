@@ -10,6 +10,12 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // Native-coin schema extensions use MySQL MODIFY COLUMN/ENUM syntax.
+        // SQLite is used only by the existing lightweight test suite.
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // ── payment_orders.currency: extend to native coins ───
         DB::statement("
             ALTER TABLE payment_orders
@@ -190,6 +196,10 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // Revert payment_orders
         DB::statement("
             ALTER TABLE payment_orders

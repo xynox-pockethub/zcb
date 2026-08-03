@@ -106,6 +106,8 @@ class TatumService
                 'chain'   => $this->subChain[$chain],
                 'url'     => $webhookUrl,
             ],
+            'finality' => config('services.tatum.gateway_finality', 'confirmed'),
+            'templateId' => config('services.tatum.webhook_template', 'enriched'),
         ]);
 
         return $response['id'];
@@ -126,12 +128,17 @@ class TatumService
         string $webhookUrl
     ): string {
         $response = $this->post('/v4/subscription', [
-            'type' => 'ADDRESS_TRANSACTION',
+            // ADDRESS_EVENT is documented and stable across the current v4 alert
+            // schema. Do not enable INCOMING_NATIVE_TX until its provider-account
+            // schema is confirmed in sandbox.
+            'type' => 'ADDRESS_EVENT',
             'attr' => [
                 'address' => $address,
                 'chain'   => $this->subChain[$chain],
                 'url'     => $webhookUrl,
             ],
+            'finality' => config('services.tatum.gateway_finality', 'confirmed'),
+            'templateId' => config('services.tatum.webhook_template', 'enriched'),
         ]);
 
         return $response['id'];
@@ -222,7 +229,7 @@ class TatumService
         try {
             $response = $this->get('/v4/data/wallet/portfolio', [
                 'chain'      => $this->v4Chain[$chain],
-                'address'    => $address,
+                'addresses'  => $address,
                 'tokenTypes' => 'fungible',
             ]);
 
@@ -630,8 +637,8 @@ class TatumService
     public function getEvmTransaction(string $chain, string $txHash): array
     {
         $response = $this->get('/v4/data/transactions/hash', [
-            'chain' => $this->v4Chain[$chain],
-            'hash'  => $txHash,
+            'chain'  => $this->v4Chain[$chain],
+            'hashes' => $txHash,
         ]);
 
         if (is_array($response)) {
@@ -740,7 +747,8 @@ class TatumService
             return false;
         }
 
-        $expected = hash_hmac('sha256', $rawBody, $secret);
+        // Tatum notification signatures use HMAC-SHA512 in x-payload-hash.
+        $expected = hash_hmac('sha512', $rawBody, $secret);
         return hash_equals($expected, $signature);
     }
 

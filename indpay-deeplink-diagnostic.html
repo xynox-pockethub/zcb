@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Indpay Deep Link Diagnostic — Local Use Only</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; background:#f7f7f9; }
+    main { background:#fff; padding:1.5rem; border-radius:.7rem; box-shadow:0 2px 12px #0002; }
+    label { display:block; font-weight:600; margin-top:.85rem; }
+    input { box-sizing:border-box; width:100%; padding:.65rem; margin-top:.25rem; border:1px solid #aaa; border-radius:.3rem; }
+    button { margin-top:1.25rem; width:100%; padding:.8rem; border:0; border-radius:.3rem; background:#0d6efd; color:#fff; font-size:1rem; cursor:pointer; }
+    button:disabled { opacity:.6; cursor:wait; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#111827; color:#d1fae5; padding:1rem; border-radius:.35rem; }
+    .warning { border-left:4px solid #d97706; background:#fffbeb; padding:.8rem; }
+    .result-link { display:none; margin-top:1rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Indpay Deep Link Diagnostic</h1>
+  <p class="warning"><strong>Local diagnostic only — not production code.</strong> Do not host this file publicly. Do not commit credentials. If credentials were previously embedded in an HTML file or public documentation, rotate them with Indpay before use.</p>
+  <p>This sends a multipart request to Indpay and prints the exact raw response safely. Use a fresh, unique order ID for every request.</p>
+
+  <form id="form">
+    <label>Endpoint
+      <input name="endpoint" type="url" required value="https://merchant.indpay.in.net/payin_intent_link.php">
+    </label>
+    <label>Order ID (must be unique)
+      <input name="order_id" required maxlength="100" placeholder="INRTEST-unique-value">
+    </label>
+    <label>Amount (INR)
+      <input name="amount" required inputmode="decimal" pattern="^\d+(\.\d{1,2})?$" placeholder="100.00">
+    </label>
+    <label>Customer name <input name="name" required></label>
+    <label>Customer email <input name="email" type="email" required></label>
+    <label>Customer mobile <input name="mobile" inputmode="numeric" required></label>
+    <label>User token <input name="user_token" type="password" required autocomplete="off"></label>
+    <label>API password <input name="api_password" type="password" required autocomplete="off"></label>
+    <label>API merchant ID <input name="api_merchant_id" required autocomplete="off"></label>
+    <label>Redirect URL
+      <input name="redirect_url" type="url" required placeholder="https://your-domain.example/payments/return">
+    </label>
+    <button id="submit" type="submit">Create test Deep Link</button>
+  </form>
+
+  <section id="output" hidden>
+    <h2>Response</h2>
+    <p id="meta"></p>
+    <pre id="raw"></pre>
+    <p class="result-link" id="linkWrap"><strong>Provider payment URL:</strong> <a id="paymentLink" target="_blank" rel="noopener noreferrer"></a></p>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('#form');
+  const output = document.querySelector('#output');
+  const raw = document.querySelector('#raw');
+  const meta = document.querySelector('#meta');
+  const submit = document.querySelector('#submit');
+  const linkWrap = document.querySelector('#linkWrap');
+  const paymentLink = document.querySelector('#paymentLink');
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    output.hidden = false;
+    linkWrap.style.display = 'none';
+    raw.textContent = 'Sending request…';
+    meta.textContent = '';
+
+    const data = new FormData(form);
+    const endpoint = data.get('endpoint');
+    data.delete('endpoint');
+
+    try {
+      const response = await fetch(endpoint, { method: 'POST', body: data });
+      const text = await response.text();
+      meta.textContent = `HTTP ${response.status} ${response.statusText || ''}`.trim();
+      raw.textContent = text; // textContent prevents response HTML/JS from executing
+
+      try {
+        const json = JSON.parse(text);
+        const url = json.payment_url || json.link || json.paymentUrl || null;
+        if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+          paymentLink.href = url;
+          paymentLink.textContent = url;
+          linkWrap.style.display = 'block';
+        }
+      } catch (_) {
+        // Raw response is intentionally retained for provider debugging.
+      }
+    } catch (error) {
+      raw.textContent = `Browser request failed: ${error.message}\n\nIf this is a CORS/network error, do not work around it by exposing credentials. Run the request from your backend/server instead.`;
+    } finally {
+      submit.disabled = false;
+      // Clear secrets from the visible form after the request.
+      form.elements.user_token.value = '';
+      form.elements.api_password.value = '';
+    }
+  });
+</script>
+</body>
+</html>

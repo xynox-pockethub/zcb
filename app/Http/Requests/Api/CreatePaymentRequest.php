@@ -99,6 +99,19 @@ class CreatePaymentRequest extends FormRequest
                     return;
                 }
 
+                // Indpay Deep Link requires customer identity/contact data. It is
+                // intentionally validated by our API rather than accepted as an
+                // optional provider-side default.
+                if ($currency === 'INR') {
+                    foreach (['customer_name', 'customer_email', 'customer_phone'] as $field) {
+                        if (blank($this->input($field))) {
+                            $validator->errors()->add($field,
+                                'Customer ' . str_replace('customer_', '', $field) . ' is required for INR payments'
+                            );
+                        }
+                    }
+                }
+
                 // ── Feature 3: Native coin chain validation ────
                 // BNB can only be on BEP20, TRX on TRC20, ETH on ERC20
                 if ($isNative && $chain) {

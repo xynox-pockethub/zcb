@@ -5,6 +5,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Webhook\TatumController;
 use App\Http\Controllers\Webhook\KmsApprovalController;
+use App\Http\Controllers\Webhook\IndpayController;
 
 /*
 |--------------------------------------------------------------------------
@@ -66,6 +67,12 @@ Route::prefix('webhooks')->group(function () {
     // Verification: x-payload-hash header (HMAC-SHA256)
     Route::post('/tatum', [TatumController::class, 'handle'])
         ->name('webhooks.tatum');
+
+    // Configure this public HTTPS URL in the Indpay merchant panel.
+    // Callback data is never trusted for a balance credit; it only triggers
+    // a server-to-server Indpay status verification.
+    Route::post('/indpay/payin', [IndpayController::class, 'payin'])
+        ->name('webhooks.indpay.payin');
 });
 
 /*

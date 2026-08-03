@@ -10,6 +10,9 @@ return [
         'api_key'             => env('TATUM_API_KEY'),
         'base_url'            => env('TATUM_BASE_URL', 'https://api.tatum.io'),
         'webhook_hmac_secret' => env('TATUM_WEBHOOK_HMAC_SECRET'),
+        'webhook_template'    => env('TATUM_WEBHOOK_TEMPLATE', 'legacy'), // switch to enriched only after sandbox payload capture
+        'gateway_finality'    => env('TATUM_GATEWAY_FINALITY', 'confirmed'),
+        'treasury_finality'   => env('TATUM_TREASURY_FINALITY', 'final'),
 
         // IP address(es) of your KMS server (comma-separated)
         // KMS daemon calls GET /kms-approve/{txId} from this IP
@@ -29,6 +32,27 @@ return [
         'main_wallet_bep20'   => env('TATUM_MAIN_WALLET_BEP20'),
         'main_wallet_trc20'   => env('TATUM_MAIN_WALLET_TRC20'),
         'main_wallet_erc20'   => env('TATUM_MAIN_WALLET_ERC20'),
+    ],
+
+    // Indpay credentials are server-side only. Never expose these in browser code,
+    // merchant API responses, logs, or committed files.
+    'indpay' => [
+        'base_url'            => env('INDPAY_BASE_URL', 'https://merchant.indpay.in.net'),
+        'user_token'          => env('INDPAY_USER_TOKEN'),
+        'api_password'        => env('INDPAY_API_PASSWORD'),
+        'merchant_id'         => env('INDPAY_MERCHANT_ID'),
+        'merchant_secret_key' => env('INDPAY_MERCHANT_SECRET_KEY'),
+        'wallet_id'           => env('INDPAY_WALLET_ID'),
+        'transaction_pin'     => env('INDPAY_TRANSACTION_PIN'),
+        'return_url'          => env('INDPAY_RETURN_URL'),
+        'webhook_url'         => env('INDPAY_WEBHOOK_URL'),
+        'payin_intent_url'    => env('INDPAY_PAYIN_INTENT_URL', 'https://merchant.indpay.in.net/payin_intent_link.php'),
+        'payin_status_url'    => env('INDPAY_PAYIN_STATUS_URL', 'https://merchant.indpay.in.net/payin_status_intent.php'),
+        'payout_url'          => env('INDPAY_PAYOUT_URL', 'https://merchant.indpay.in.net/payout_root_2.php'),
+        'payout_status_url'   => env('INDPAY_PAYOUT_STATUS_URL', 'https://merchant.indpay.in.net/payout_root_2_status.php'),
+        'balance_url'         => env('INDPAY_BALANCE_URL', 'https://merchant.indpay.in.net/balance.php'),
+        'connect_timeout'     => env('INDPAY_CONNECT_TIMEOUT', 10),
+        'timeout'             => env('INDPAY_TIMEOUT', 30),
     ],
 
     'bscscan' => [

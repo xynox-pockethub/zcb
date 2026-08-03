@@ -8,6 +8,7 @@ use App\Models\Conversion;
 use App\Models\MerchantExchangeConfig;
 use App\Models\SystemSetting;
 use App\Services\ExchangeService;
+use App\Services\IndpayPaymentService;
 use App\Services\MoneyService;
 use App\Services\RateService;
 use App\Services\TatumService;
@@ -52,9 +53,10 @@ class ExchangeController extends Controller
     ];
 
     public function __construct(
-        private ExchangeService  $exchangeService,
-        private RateService      $rateService,
-        private TwoFactorService $twoFactorService
+        private ExchangeService      $exchangeService,
+        private RateService          $rateService,
+        private TwoFactorService     $twoFactorService,
+        private IndpayPaymentService $indpayPayments
     ) {}
 
     // ─── Get Rate + Preview ───────────────────────────────────
@@ -150,6 +152,38 @@ class ExchangeController extends Controller
                     'message' => $e->getMessage(),
                 ],
             ], 503);
+        }
+    }
+
+    /** Create a merchant-owned INR exchange deposit. This is distinct from an
+     * INR customer gateway payment and is available to both account types. */
+    public function createInrDeposit(Request $request): JsonResponse
+    {
+        $request->validate([
+            'amount' => ['required', 'numeric', 'gt:0'],
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'email', 'max:255'],
+            'mobile' => ['required', 'string', 'max:20'],
+        ]);
+        $merchant = $request->attributes->get('merchant');
+        $amount = MoneyService::formatToDecimals((string) $request->amount, 2);
+        try {
+            $order = $this->indpayPayments->createPayin($merchant, [
+                'order_id' => 'EXD-' . strtoupper((string) \Illuminate\Support\Str::uuid()),
+                'amount' => $amount, 'customer_name' => $request->name,
+                'customer_email' => $request->email, 'customer_phone' => $request->mobile,
+                'description' => 'INR exchange deposit', 'created_via' => 'merchant_panel',
+            ], 'exchange_deposit');
+            return response()->json(['success' => true, 'data' => [
+                'deposit_id' => $order->uuid, 'currency' => 'INR', 'amount' => $amount,
+                'status' => $order->status, 'payment' => [
+                    'type' => 'upi_intent', 'upi_uri' => $order->indpay_upi_uri,
+                    'qr_data' => $order->indpay_upi_uri,
+                ], 'expires_at' => $order->expires_at,
+            ]], 201);
+        } catch (\Throwable $e) {
+            \Log::error('INR exchange deposit creation failed', ['merchant_id' => $merchant->id, 'error' => $e->getMessage()]);
+            return response()->json(['success' => false, 'error' => ['code' => 'DEPOSIT_CREATION_FAILED', 'message' => 'Could not create INR deposit']], 503);
         }
     }
 

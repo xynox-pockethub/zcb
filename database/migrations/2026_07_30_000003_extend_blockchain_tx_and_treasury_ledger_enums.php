@@ -10,6 +10,12 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // SQLite has no ALTER ... MODIFY COLUMN / ENUM support. The base schema
+        // remains sufficient for SQLite feature tests; MySQL is production DB.
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // ── blockchain_transactions.tx_type ───────────────────
         // Add: treasury_external_withdrawal (Feature 1)
         // Add: native_coin_sweep            (Feature 3)
@@ -45,6 +51,10 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         // Revert blockchain_transactions.tx_type
         DB::statement("
             ALTER TABLE blockchain_transactions

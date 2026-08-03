@@ -27,7 +27,8 @@ class PaymentService
         private NotificationService     $notification,
         private FeeService              $feeService,
         private PartialPaymentService   $partialPaymentService,
-        private SettlementTimingService $settlementTimingService
+        private SettlementTimingService $settlementTimingService,
+        private IndpayPaymentService    $indpayPaymentService
     ) {}
 
     // ═══════════════════════════════════════════════════════════
@@ -43,6 +44,11 @@ class PaymentService
     public function createUsdtOrder(Merchant $merchant, array $data): PaymentOrder
     {
         $currency = strtoupper($data['currency'] ?? 'USDT');
+
+        // INR is a provider-backed payment flow, not a blockchain/USDT order.
+        if ($currency === 'INR') {
+            return $this->indpayPaymentService->createPayin($merchant, $data, 'gateway');
+        }
 
         if (TatumService::isNativeCoin($currency)) {
             return $this->createNativeCoinOrder($merchant, $data);

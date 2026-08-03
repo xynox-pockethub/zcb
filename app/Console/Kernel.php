@@ -29,6 +29,11 @@ class Kernel extends ConsoleKernel
         $schedule->call(fn() => $this->retryFailedWebhooks())
             ->everyMinute()->name('retry-failed-webhooks')->withoutOverlapping();
 
+        // Provider callbacks are not trusted as settlement confirmation. Polling
+        // gives recovery when callbacks are delayed, missing or malformed.
+        $schedule->call(fn() => $this->pollIndpayTransactions())
+            ->everyMinute()->name('poll-indpay-transactions')->withoutOverlapping();
+
         // ── Every 5 Minutes ───────────────────────────────────
         $schedule->call(fn() => $this->expirePaymentOrders())
             ->everyFiveMinutes()->name('expire-payment-orders')->withoutOverlapping();
@@ -48,6 +53,9 @@ class Kernel extends ConsoleKernel
         // ── Every Hour ────────────────────────────────────────
         $schedule->call(fn() => $this->reconcileBalances())
             ->hourly()->name('reconcile-balances')->withoutOverlapping();
+
+        $schedule->call(fn() => $this->reconcileIndpayBalance())
+            ->hourly()->name('reconcile-indpay-balance')->withoutOverlapping();
 
         $schedule->call(fn() => $this->monitorGasWallets())
             ->hourly()->name('monitor-gas-wallets')->withoutOverlapping();
@@ -202,6 +210,47 @@ class Kernel extends ConsoleKernel
                     }
                 }
             });
+    }
+
+    // ─── Indpay status polling ─────────────────────────────────
+
+    private function pollIndpayTransactions(): void
+    {
+        $payins = app(\App\Services\IndpayPaymentService::class);
+        $payouts = app(\App\Services\PayoutService::class);
+
+        \App\Models\PaymentOrder::where('inr_provider', 'indpay')
+            ->whereIn('status', ['awaiting_payment', 'detecting', 'confirming'])
+            ->where('expires_at', '>', now())->orderBy('id')->limit(50)->get()
+            ->each(function ($order) use ($payins) {
+                try { $payins->verifyAndCredit($order); }
+                catch (\Throwable $e) { Log::warning("Indpay payin poll failed #{$order->id}: " . $e->getMessage()); }
+            });
+
+        \App\Models\Payout::where('currency', 'INR')->where('inr_provider', 'indpay')
+            ->whereIn('status', ['processing', 'in_transit'])->orderBy('id')->limit(50)->get()
+            ->each(function ($payout) use ($payouts) {
+                try { $payouts->verifyIndpayPayout($payout); }
+                catch (\Throwable $e) { Log::warning("Indpay payout poll failed #{$payout->id}: " . $e->getMessage()); }
+            });
+    }
+
+    /** Aggregate provider balance is a discrepancy signal only, never a credit instruction. */
+    private function reconcileIndpayBalance(): void
+    {
+        try {
+            $result = app(\App\Services\IndpayService::class)->balance();
+            if (!in_array(strtolower((string) ($result['status'] ?? '')), ['true', 'success'], true)) {
+                throw new \RuntimeException('Indpay returned unsuccessful balance response');
+            }
+            Log::info('Indpay aggregate balance reconciled', [
+                'payin_balance' => $result['payin_balance'] ?? null,
+                'payin_intent_balance' => $result['payin_intent_balance'] ?? null,
+                'payout_balance' => $result['payout_balance'] ?? null,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Indpay balance reconciliation failed: ' . $e->getMessage());
+        }
     }
 
     // ─── Retry Failed Webhooks ────────────────────────────────
