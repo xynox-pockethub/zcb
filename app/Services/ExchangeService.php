@@ -24,9 +24,152 @@ class ExchangeService
     public function __construct(
         private RateService         $rateService,
         private WebhookService      $webhook,
-        private NotificationService $notification
+        private NotificationService $notification,
+        private \App\Services\AssetLedgerService $assetLedger
     ) {}
 
+    /**
+     * Complete a conversion that originated from a ConversionDepositIntent.
+     * Preconditions:
+     *  - intent->status === 'ready_to_convert'
+     *  - intent->sweep_tx_hash is present (proof of on-chain treasury receipt)
+     *
+     * This method atomically debits the treasury on-chain custody (cached_usdt_balance)
+     * and credits the merchant INR balance, records ledger entries, and creates
+     * a Conversion record linked to the intent. It is idempotent if the intent
+     * already has a conversion_id set.
+     */
+    public function completeConversionFromIntent(\App\Models\ConversionDepositIntent $intent): \App\Models\Conversion
+    {
+        // Idempotency: if already converted, return existing conversion
+        if ($intent->conversion_id) {
+            return \App\Models\Conversion::findOrFail($intent->conversion_id);
+        }
+
+        if ($intent->status !== 'ready_to_convert') {
+            throw new \LogicException('Conversion intent not ready to convert');
+        }
+
+        return DB::transaction(function () use ($intent) {
+            $intent = \App\Models\ConversionDepositIntent::whereKey($intent->id)->lockForUpdate()->firstOrFail();
+
+            if ($intent->conversion_id) {
+                return \App\Models\Conversion::findOrFail($intent->conversion_id);
+            }
+
+            if ($intent->status !== 'ready_to_convert') {
+                throw new \LogicException('Conversion intent changed status while locking');
+            }
+
+            $merchant = $intent->merchant;
+            $fromAmountStr = MoneyService::formatToDecimals($intent->received_amount, $intent->decimals);
+
+            // Obtain pricing preview using existing rate service
+            $preview = $this->rateService->calculatePreview($merchant->id, 'usdt_to_inr', $fromAmountStr);
+
+            // Reuse same bookkeeping as executeUsdtToInr but debit treasury instead of merchant USDT
+            $inrDecimals = 2;
+            $netInrStr        = MoneyService::formatToDecimals($preview['net_output'], $inrDecimals);
+            $grossInrStr      = MoneyService::formatToDecimals($preview['gross_output'], $inrDecimals);
+            $feeAmountStr     = MoneyService::formatToDecimals($preview['fee_amount'], $inrDecimals);
+            $effectiveRateStr = MoneyService::formatToDecimals($preview['effective_rate'], 6);
+            $midRateStr       = MoneyService::formatToDecimals($preview['mid_rate'], 6);
+
+            // Lock INR pool
+            $inrPool = InrPool::lockForUpdate()->firstOrFail();
+            if (bccomp(MoneyService::formatToDecimals($inrPool->available_balance, 2), $grossInrStr, 2) < 0) {
+                throw new \RuntimeException('Insufficient INR pool liquidity for conversion');
+            }
+
+            // Create conversion record
+            $conversion = Conversion::create([
+                'uuid'                => Str::uuid(),
+                'merchant_id'         => $merchant->id,
+                'from_currency'       => 'USDT',
+                'to_currency'         => 'INR',
+                'from_amount'         => $fromAmountStr,
+                'to_amount'           => $netInrStr,
+                'market_mid_rate'     => $midRateStr,
+                'rate_offset'         => $preview['rate_offset'],
+                'spread_percentage'   => $preview['spread_pct'],
+                'effective_rate'      => $effectiveRateStr,
+                'rate_locked_at'      => now(),
+                'rate_source'         => $preview['rate_source'],
+                'fee_type'            => 'percentage',
+                'fee_percentage'      => 0.5,
+                'fee_fixed_amount'    => 0,
+                'fee_currency'        => 'INR',
+                'fee_amount'          => $feeAmountStr,
+                'fee_deduct_from'     => 'output',
+                'spread_profit_amount'=> MoneyService::formatToDecimals(MoneyService::mul(MoneyService::sub($midRateStr, $effectiveRateStr, 6), $fromAmountStr, 2), 2),
+                'status'              => 'processing',
+                'two_fa_verified'     => true,
+                'two_fa_verified_at'  => now(),
+            ]);
+
+            // Debit treasury cached USDT balance and create TreasuryLedger
+            $treasury = TreasuryWallet::where('chain', $intent->chain)->where('is_active', true)->lockForUpdate()->firstOrFail();
+            $treasuryBefore = MoneyService::formatToDecimals($treasury->cached_usdt_balance, 6);
+
+            DB::statement(
+                'UPDATE treasury_wallets
+                 SET cached_usdt_balance = cached_usdt_balance - ?, balance_updated_at = ?
+                 WHERE id = ?',
+                 [$intent->received_amount, now(), $treasury->id]
+            );
+
+            TreasuryLedger::create([
+                'treasury_wallet_id' => $treasury->id,
+                'chain'              => $intent->chain,
+                'entry_type'         => 'debit_conversion_in',
+                'amount'             => $intent->received_amount,
+                'balance_before'     => $treasuryBefore,
+                'balance_after'      => MoneyService::sub($treasuryBefore, $intent->received_amount, 6),
+                'reference_type'     => 'conversion_deposit_intent',
+                'reference_id'       => $intent->id,
+                'tx_hash'            => $intent->sweep_tx_hash,
+                'description'        => "Conversion deposit sweep — intent {$intent->uuid}",
+                'created_by'         => 'system',
+            ]);
+
+            // Credit merchant INR (use merchant settlement wallet and ledger for parity)
+            $wallet = MerchantSettlementWallet::where('merchant_id', $merchant->id)->lockForUpdate()->firstOrFail();
+            $inrBefore = MoneyService::formatToDecimals($wallet->inr_available, 2);
+
+            DB::statement(
+                'UPDATE merchant_settlement_wallets
+                 SET inr_available = inr_available + ?, inr_total_received = inr_total_received + ?, inr_total_converted = inr_total_converted + ?
+                 WHERE merchant_id = ?',
+                [$netInrStr, $netInrStr, $netInrStr, $merchant->id]
+            );
+
+            SettlementWalletLedger::create([
+                'merchant_id'    => $merchant->id,
+                'currency'       => 'INR',
+                'entry_type'     => 'credit_conversion_in',
+                'amount'         => $netInrStr,
+                'balance_before' => $inrBefore,
+                'balance_after'  => MoneyService::add($inrBefore, $netInrStr, 2),
+                'reference_type' => 'conversion',
+                'reference_id'   => $conversion->id,
+                'reference_uuid' => $conversion->uuid,
+                'description'    => "INR credited from conversion deposit",
+                'created_by'     => 'system',
+            ]);
+
+            // INR pool debit + fee credit (reuse existing helper)
+            $this->processInrPoolForConversion($inrPool, $grossInrStr, $feeAmountStr, $conversion, $merchant->id);
+
+            // Fees
+            $this->recordConversionFee($conversion, $feeAmountStr, 'INR', $conversion->spread_profit_amount ?? '0', $merchant->id, null, 'inr_pool');
+
+            // Finalize conversion and update intent
+            $conversion->update(['status' => 'completed', 'completed_at' => now()]);
+            $intent->update(['status' => 'converted', 'conversion_id' => $conversion->id, 'converted_at' => now()]);
+
+            return $conversion;
+        });
+    }
     // ═══════════════════════════════════════════════════════════
     // CONVERT — Main Entry Point
     // ═══════════════════════════════════════════════════════════
