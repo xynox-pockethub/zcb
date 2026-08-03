@@ -154,6 +154,55 @@ class PayoutServiceNativePayoutTest extends TestCase
         $this->assertSame(1, $mainWallet->fresh()->pending_payout_count);
     }
 
+    public function test_dropped_transactions_escalate_to_manual_review(): void
+    {
+        $merchant = Merchant::create([
+            'uuid' => (string) Str::uuid(),
+            'account_type' => 'usdt',
+            'business_name' => 'Dropped Tx Merchant',
+            'email' => 'dropped@example.com',
+            'password' => bcrypt('dropped-secret'),
+            'status' => 'active',
+        ]);
+
+        $payout = Payout::create([
+            'uuid' => (string) Str::uuid(),
+            'merchant_id' => $merchant->id,
+            'initiated_by' => 'merchant',
+            'currency' => 'BNB',
+            'gross_amount' => '1.000000',
+            'gas_fee' => '0',
+            'net_amount' => '1.000000',
+            'chain' => 'BEP20',
+            'to_wallet_address' => '0xrecipient',
+            'status' => 'in_transit',
+        ]);
+
+        $btx = BlockchainTransaction::create([
+            'uuid' => (string) Str::uuid(),
+            'payout_id' => $payout->id,
+            'tx_type' => 'payout_to_merchant',
+            'chain' => 'BEP20',
+            'token' => 'BNB',
+            'from_address' => '0xfrom',
+            'to_address' => '0xto',
+            'amount' => '1.000000',
+            'tx_hash' => '0xdeadbeef',
+            'status' => 'confirming',
+            'required_confirmations' => 1,
+        ]);
+
+        $service = $this->app->make(PayoutService::class);
+        $service->handleTransactionMonitoringOutcome($payout, $btx, [
+            'state' => 'dropped',
+            'reason' => 'Transaction was dropped from the mempool',
+        ]);
+
+        $this->assertSame('manual_review', $payout->fresh()->status);
+        $this->assertContains($btx->fresh()->status, ['dropped', 'failed']);
+        $this->assertSame('Transaction was dropped from the mempool', $btx->fresh()->error_message);
+    }
+
     public function test_monitoring_failure_escalates_to_manual_review_after_repeated_polling(): void
     {
         $merchant = Merchant::create([

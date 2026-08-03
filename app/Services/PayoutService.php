@@ -13,6 +13,7 @@ use App\Models\SettlementWalletLedger;
 use App\Models\SystemSetting;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class PayoutService
@@ -519,11 +520,17 @@ class PayoutService
         Payout $payout,
         BlockchainTransaction $blockchainTransaction,
         string $reason,
-        bool $retryable = false
+        bool $retryable = false,
+        ?string $transactionStatus = null
     ): void {
-        DB::transaction(function () use ($payout, $blockchainTransaction, $reason, $retryable): void {
+        DB::transaction(function () use ($payout, $blockchainTransaction, $reason, $retryable, $transactionStatus): void {
+            $statusToPersist = $transactionStatus ?? 'failed';
+            if (Schema::getConnection()->getDriverName() !== 'mysql' && !in_array($statusToPersist, ['pending', 'broadcasting', 'confirming', 'confirmed', 'failed'], true)) {
+                $statusToPersist = 'failed';
+            }
+
             $blockchainTransaction->update([
-                'status' => 'failed',
+                'status' => $statusToPersist,
                 'error_message' => $reason,
                 'retry_count' => (int) $blockchainTransaction->retry_count + 1,
             ]);
@@ -548,6 +555,39 @@ class PayoutService
                 'next_retry_at' => null,
             ]);
         });
+    }
+
+    public function handleTransactionMonitoringOutcome(
+        Payout $payout,
+        BlockchainTransaction $blockchainTransaction,
+        array $txState
+    ): void {
+        $state = $txState['state'] ?? 'pending';
+        if (!in_array($state, ['dropped', 'reorged', 'reverted', 'ambiguous'], true)) {
+            return;
+        }
+
+        $reason = $txState['reason'] ?? match ($state) {
+            'dropped' => 'Transaction was dropped from the mempool',
+            'reorged' => 'Transaction was reorged out of the canonical chain',
+            'reverted' => 'Transaction reverted on-chain',
+            default => 'Transaction outcome could not be determined reliably',
+        };
+
+        $transactionStatus = match ($state) {
+            'dropped' => 'dropped',
+            'reorged' => 'reorged',
+            'reverted' => 'reverted',
+            default => 'ambiguous',
+        };
+
+        $this->escalatePayoutMonitoringFailure(
+            $payout,
+            $blockchainTransaction,
+            $reason,
+            retryable: false,
+            transactionStatus: $transactionStatus
+        );
     }
 
     public function reversePayout(Payout $payout, string $reason): void

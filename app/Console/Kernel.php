@@ -184,34 +184,36 @@ class Kernel extends ConsoleKernel
 
                 if (!$btx->tx_hash) continue;
 
-                try {
-                    $txBlock = $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
-                } catch (\Throwable $e) {
+                $txState = $tatumService->inspectTransactionState($payout->chain, $btx->tx_hash);
+                $txStateName = $txState['state'] ?? 'pending';
+
+                if (in_array($txStateName, ['dropped', 'reorged', 'reverted'], true)) {
+                    $payoutService->handleTransactionMonitoringOutcome($payout, $btx, $txState);
+                    continue;
+                }
+
+                if ($txStateName === 'ambiguous') {
                     $btx->retry_count = (int) $btx->retry_count + 1;
-                    $btx->error_message = $e->getMessage();
+                    $btx->error_message = $txState['reason'] ?? 'Transaction outcome could not be determined reliably';
                     $btx->save();
 
                     if ($btx->retry_count >= 3) {
-                        $payoutService->escalatePayoutMonitoringFailure(
-                            $payout,
-                            $btx,
-                            'Transaction lookup failed during payout confirmation polling'
-                        );
+                        $payoutService->handleTransactionMonitoringOutcome($payout, $btx, $txState);
                     }
                     continue;
                 }
 
+                $txBlock = $txState['block_number'] ?? $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
                 if (!$txBlock) {
                     $btx->retry_count = (int) $btx->retry_count + 1;
-                    $btx->error_message = 'Transaction not found or still pending on-chain';
+                    $btx->error_message = $txState['reason'] ?? 'Transaction not found or still pending on-chain';
                     $btx->save();
 
                     if ($btx->retry_count >= 3) {
-                        $payoutService->escalatePayoutMonitoringFailure(
-                            $payout,
-                            $btx,
-                            'Transaction lookup did not return a block number after repeated polling'
-                        );
+                        $payoutService->handleTransactionMonitoringOutcome($payout, $btx, [
+                            'state' => 'ambiguous',
+                            'reason' => $txState['reason'] ?? 'Transaction lookup did not return a block number after repeated polling',
+                        ]);
                     }
                     continue;
                 }
