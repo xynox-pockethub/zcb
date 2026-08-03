@@ -384,7 +384,8 @@ class TatumService
         string $toAddress,
         $amount,
         string $signatureId,
-        array  $fee = []
+        array  $fee = [],
+        ?int   $nonce = null
     ): string {
         $c               = $this->v3Chain[$chain];
         $nativeDecimals  = $this->nativeDecimals[$chain]; // 18 for BNB/ETH
@@ -396,6 +397,10 @@ class TatumService
             'currency'    => $this->nativeToken[$chain],
             'signatureId' => $signatureId,
         ];
+
+        if ($nonce !== null) {
+            $payload['nonce'] = $nonce;
+        }
 
         if (!empty($fee)) {
             $payload['fee'] = [
@@ -430,12 +435,13 @@ class TatumService
         string $toAddress,
         $amount,
         string $signatureId,
-        array  $fee = []
+        array  $fee = [],
+        ?int   $nonce = null
     ): string {
         return match ($chain) {
             'TRC20' => $this->sendNativeTrx($toAddress, $amount, $signatureId),
             'BEP20',
-            'ERC20' => $this->sendNativeEvm($chain, $toAddress, $amount, $signatureId, $fee),
+            'ERC20' => $this->sendNativeEvm($chain, $toAddress, $amount, $signatureId, $fee, $nonce),
             default => throw new \InvalidArgumentException("Unsupported chain: {$chain}"),
         };
     }

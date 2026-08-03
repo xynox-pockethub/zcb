@@ -3,6 +3,7 @@
 
 namespace App\Console;
 
+use App\Console\Commands\ValidateTatumSandbox;
 use App\Services\MoneyService;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
@@ -10,6 +11,9 @@ use Illuminate\Support\Facades\Log;
 
 class Kernel extends ConsoleKernel
 {
+    protected $commands = [
+        ValidateTatumSandbox::class,
+    ];
     protected function schedule(Schedule $schedule): void
     {
         // ── Every Minute ──────────────────────────────────────
@@ -137,7 +141,7 @@ class Kernel extends ConsoleKernel
     private function checkPayoutConfirmations(): void
     {
         $payouts = \App\Models\Payout::where('status', 'in_transit')
-            ->where('currency', 'USDT')
+            ->whereIn('currency', ['USDT', 'BNB', 'TRX', 'ETH'])
             ->whereNotNull('chain')
             ->get();
 
@@ -162,14 +166,55 @@ class Kernel extends ConsoleKernel
                             'tx_hash' => $status['tx_id'],
                             'status'  => 'confirming',
                         ]);
+                    } else {
+                        $btx->retry_count = (int) $btx->retry_count + 1;
+                        $btx->error_message = 'KMS transaction did not produce a broadcast tx id';
+                        $btx->save();
+
+                        if ($btx->retry_count >= 3) {
+                            $payoutService->escalatePayoutMonitoringFailure(
+                                $payout,
+                                $btx,
+                                'KMS transaction did not produce a broadcast tx id after repeated polling'
+                            );
+                        }
                     }
                     continue;
                 }
 
                 if (!$btx->tx_hash) continue;
 
-                $txBlock = $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
-                if (!$txBlock) continue;
+                try {
+                    $txBlock = $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
+                } catch (\Throwable $e) {
+                    $btx->retry_count = (int) $btx->retry_count + 1;
+                    $btx->error_message = $e->getMessage();
+                    $btx->save();
+
+                    if ($btx->retry_count >= 3) {
+                        $payoutService->escalatePayoutMonitoringFailure(
+                            $payout,
+                            $btx,
+                            'Transaction lookup failed during payout confirmation polling'
+                        );
+                    }
+                    continue;
+                }
+
+                if (!$txBlock) {
+                    $btx->retry_count = (int) $btx->retry_count + 1;
+                    $btx->error_message = 'Transaction not found or still pending on-chain';
+                    $btx->save();
+
+                    if ($btx->retry_count >= 3) {
+                        $payoutService->escalatePayoutMonitoringFailure(
+                            $payout,
+                            $btx,
+                            'Transaction lookup did not return a block number after repeated polling'
+                        );
+                    }
+                    continue;
+                }
 
                 $confirmations = $walletService->getConfirmations(
                     $payout->chain, $btx->tx_hash, $txBlock

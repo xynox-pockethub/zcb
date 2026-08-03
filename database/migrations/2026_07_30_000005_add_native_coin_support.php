@@ -10,9 +10,45 @@ return new class extends Migration
 {
     public function up(): void
     {
+        $driver = DB::getDriverName();
+
+        if ($driver === 'sqlite') {
+            if (!Schema::hasColumn('merchant_settlement_wallets', 'bnb_available')) {
+                Schema::table('merchant_settlement_wallets', function (Blueprint $table) {
+                    $table->decimal('bnb_available', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('bnb_pending', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('bnb_locked', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('bnb_total_received', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('bnb_total_withdrawn', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('bnb_total_fees_paid', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('trx_available', 18, 6)->default('0.000000');
+                    $table->decimal('trx_pending', 18, 6)->default('0.000000');
+                    $table->decimal('trx_locked', 18, 6)->default('0.000000');
+                    $table->decimal('trx_total_received', 18, 6)->default('0.000000');
+                    $table->decimal('trx_total_withdrawn', 18, 6)->default('0.000000');
+                    $table->decimal('trx_total_fees_paid', 18, 6)->default('0.000000');
+                    $table->decimal('eth_available', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('eth_pending', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('eth_locked', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('eth_total_received', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('eth_total_withdrawn', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('eth_total_fees_paid', 36, 18)->default('0.000000000000000000');
+                });
+            }
+
+            if (!Schema::hasColumn('main_wallets', 'cached_bnb_balance')) {
+                Schema::table('main_wallets', function (Blueprint $table) {
+                    $table->decimal('cached_bnb_balance', 36, 18)->default('0.000000000000000000');
+                    $table->decimal('cached_trx_balance', 18, 6)->default('0.000000');
+                    $table->decimal('cached_eth_balance', 36, 18)->default('0.000000000000000000');
+                });
+            }
+
+            return;
+        }
+
         // Native-coin schema extensions use MySQL MODIFY COLUMN/ENUM syntax.
-        // SQLite is used only by the existing lightweight test suite.
-        if (DB::getDriverName() !== 'mysql') {
+        if ($driver !== 'mysql') {
             return;
         }
 

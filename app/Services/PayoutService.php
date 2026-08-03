@@ -32,10 +32,10 @@ class PayoutService
         array    $data,
         bool     $twoFaVerified = false
     ): Payout {
-        $currency      = $data['currency'];
+        $currency      = strtoupper((string) ($data['currency'] ?? ''));
         $amountStr     = MoneyService::formatToDecimals(
             (string) $data['amount'],
-            $currency === 'USDT' ? 6 : 2
+            MerchantSettlementWallet::getDecimals($currency)
         );
         $settings      = $merchant->payoutSettings;
 
@@ -69,8 +69,8 @@ class PayoutService
                 );
             }
 
-            // Calculate gas fee for USDT
-            $gasFee    = MoneyService::formatToDecimals('0', 6);
+            // Calculate gas fee for USDT; native payouts have no gas fee deducted.
+            $gasFee    = MoneyService::formatToDecimals('0', MerchantSettlementWallet::getDecimals($currency));
             $netAmount = $amountStr;
 
             if ($currency === 'USDT' && !empty($data['chain'])) {
@@ -128,6 +128,10 @@ class PayoutService
             $this->processUsdtPayout($payout);
             return;
         }
+        if (TatumService::isNativeCoin($payout->currency)) {
+            $this->processNativePayout($payout);
+            return;
+        }
         if ($payout->currency === 'INR') {
             $this->processIndpayPayout($payout);
         }
@@ -139,6 +143,7 @@ class PayoutService
     {
         try {
             $mainWallet = MainWallet::findOrFail($payout->from_main_wallet_id);
+            $this->validatePayoutDispatch($payout, $mainWallet, $payout->net_amount, 'USDT');
 
             $nonce = null;
             if (in_array($payout->chain, ['BEP20', 'ERC20'])) {
@@ -221,6 +226,138 @@ class PayoutService
         }
     }
 
+    private function processNativePayout(Payout $payout): void
+    {
+        try {
+            $mainWallet = MainWallet::findOrFail($payout->from_main_wallet_id);
+            $this->validatePayoutDispatch($payout, $mainWallet, $payout->net_amount, $payout->currency);
+
+            $nonce = null;
+            if (in_array($payout->chain, ['BEP20', 'ERC20'], true)) {
+                $nonce = NonceTracker::getNextNonce(
+                    $mainWallet->address,
+                    $payout->chain
+                );
+            }
+
+            $fee = [];
+            if (in_array($payout->chain, ['BEP20', 'ERC20'], true)) {
+                $fee = $this->tatum->estimateEvmNativeFee(
+                    $payout->chain,
+                    $mainWallet->address,
+                    $payout->to_wallet_address
+                );
+            }
+
+            $amount = MoneyService::formatToDecimals(
+                $payout->net_amount,
+                MerchantSettlementWallet::getDecimals($payout->currency)
+            );
+
+            $txRef = $this->tatum->sendNative(
+                chain:       $payout->chain,
+                toAddress:   $payout->to_wallet_address,
+                amount:      $amount,
+                signatureId: $mainWallet->tatum_signature_id,
+                fee:         $fee,
+                nonce:       $nonce
+            );
+
+            DB::transaction(function () use ($payout, $mainWallet, $txRef, $amount) {
+                BlockchainTransaction::create([
+                    'uuid'                   => Str::uuid(),
+                    'payout_id'              => $payout->id,
+                    'merchant_id'            => $payout->merchant_id,
+                    'tx_type'                => 'payout_to_merchant',
+                    'chain'                  => $payout->chain,
+                    'token'                  => $payout->currency,
+                    'from_address'           => $mainWallet->address,
+                    'to_address'             => $payout->to_wallet_address,
+                    'amount'                 => $amount,
+                    'kms_tx_ref'             => $txRef,
+                    'tx_hash'                => null,
+                    'required_confirmations' => $this->walletService
+                        ->getRequiredConfirmations($payout->chain, $payout->currency),
+                    'status' => 'broadcasting',
+                ]);
+
+                $payout->update(['status' => 'in_transit']);
+                $mainWallet->increment('pending_payout_count');
+            });
+
+            Log::info('Native payout sent to KMS queue', [
+                'payout_id' => $payout->uuid,
+                'currency'  => $payout->currency,
+                'tx_ref'    => $txRef,
+                'amount'    => $amount,
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Native payout failed: ' . $e->getMessage(), [
+                'payout_id' => $payout->id,
+            ]);
+
+            $updated = Payout::where('id', $payout->id)
+                ->whereRaw('retry_count < max_retries')
+                ->update([
+                    'status'         => 'failed',
+                    'failure_reason' => $e->getMessage(),
+                    'retry_count'    => DB::raw('retry_count + 1'),
+                    'next_retry_at'  => now()->addMinutes(
+                        SystemSetting::get('payout_retry_delay_minutes', 30)
+                    ),
+                ]);
+
+            if (!$updated) {
+                $this->reversePayout($payout->fresh(), $e->getMessage());
+            }
+        }
+    }
+
+    private function validatePayoutDispatch(Payout $payout, MainWallet $mainWallet, string $amount, string $currency): void
+    {
+        if (blank($payout->to_wallet_address)) {
+            throw new \RuntimeException('Payout destination address is required before blockchain dispatch.');
+        }
+
+        if (bccomp($amount, '0', 6) <= 0) {
+            throw new \RuntimeException('Payout amount must be greater than zero.');
+        }
+
+        if ($payout->requires_approval && (blank($payout->approved_by) || blank($payout->approved_at))) {
+            throw new \RuntimeException('Payout requires approval before blockchain dispatch.');
+        }
+
+        if ($mainWallet->chain !== $payout->chain) {
+            throw new \RuntimeException('Payout chain does not match the assigned main wallet.');
+        }
+
+        if ($mainWallet->status !== 'active') {
+            throw new \RuntimeException('Assigned main wallet is not active.');
+        }
+
+        if (blank($mainWallet->tatum_signature_id)) {
+            throw new \RuntimeException('Assigned main wallet is missing a Tatum signature ID.');
+        }
+
+        $expectedCurrency = match ($currency) {
+            'USDT' => 'USDT',
+            'BNB' => 'BNB',
+            'TRX' => 'TRX',
+            'ETH' => 'ETH',
+            default => $currency,
+        };
+
+        if ($expectedCurrency !== $payout->currency) {
+            throw new \RuntimeException('Payout currency and dispatch currency do not match.');
+        }
+
+        if (BlockchainTransaction::where('payout_id', $payout->id)
+            ->whereIn('status', ['broadcasting', 'confirming', 'confirmed'])
+            ->exists()) {
+            throw new \RuntimeException('Payout has already been dispatched to the blockchain.');
+        }
+    }
+
     /** Initiate a locked INR withdrawal through Indpay. It is never completed
      * until a separate verified payout-status response is received. */
     private function processIndpayPayout(Payout $payout): void
@@ -293,29 +430,30 @@ class PayoutService
             $wallet = MerchantSettlementWallet::where('merchant_id', $payout->merchant_id)
                 ->lockForUpdate()
                 ->firstOrFail();
-            if (!in_array($payout->currency, ['USDT', 'INR'])) {
-                throw new \InvalidArgumentException("Invalid currency: {$payout->currency}");
+            $currency = strtoupper($payout->currency);
+            if (!in_array($currency, ['USDT', 'INR', 'BNB', 'TRX', 'ETH'], true)) {
+                throw new \InvalidArgumentException("Invalid currency: {$currency}");
             }
-            $currency       = strtolower($payout->currency);
-            $lockedField    = "{$currency}_locked";
-            $withdrawnField = "{$currency}_total_withdrawn";
-            $decimals       = $payout->currency === 'USDT' ? 6 : 2;
+            $currencyLower = strtolower($currency);
+            $lockedField    = "{$currencyLower}_locked";
+            $withdrawnField = "{$currencyLower}_total_withdrawn";
+            $decimals       = MerchantSettlementWallet::getDecimals($currency);
 
             $lockedBefore = MoneyService::formatToDecimals($wallet->$lockedField, $decimals);
             $balanceAfter = MoneyService::sub($lockedBefore, $payout->gross_amount, $decimals);
-            
+
             // FIX: Raw DB for precision
             DB::statement(
                 "UPDATE merchant_settlement_wallets
                  SET {$lockedField} = {$lockedField} - ?,
-                     {$withdrawnField} = {$withdrawnField} + ?
+                    {$withdrawnField} = {$withdrawnField} + ?
                  WHERE merchant_id = ?",
                 [$payout->gross_amount, $payout->gross_amount, $payout->merchant_id]
             );
 
             SettlementWalletLedger::create([
                 'merchant_id'    => $payout->merchant_id,
-                'currency'       => strtoupper($payout->currency),
+                'currency'       => $currency,
                 'entry_type'     => 'debit_payout_complete',
                 'amount'         => MoneyService::formatToDecimals($payout->gross_amount, $decimals),
                 'balance_before' => $lockedBefore,
@@ -323,7 +461,7 @@ class PayoutService
                 'reference_type' => 'payout',
                 'reference_id'   => $payout->id,
                 'reference_uuid' => $payout->uuid,
-                'description'    => "Payout completed — {$payout->currency} sent on chain",
+                'description'    => "Payout completed — {$currency} sent on chain",
                 'created_by'     => 'system',
             ]);
 
@@ -344,10 +482,13 @@ class PayoutService
                 $mainWallet = MainWallet::find($payout->from_main_wallet_id);
                 if ($mainWallet) {
                     $mainWallet->decrement('pending_payout_count');
+                    $balanceColumn = TatumService::isNativeCoin($payout->currency)
+                        ? 'cached_native_balance'
+                        : 'cached_usdt_balance';
                     DB::statement(
-                        'UPDATE main_wallets
-                         SET cached_usdt_balance = cached_usdt_balance - ?
-                         WHERE id = ?',
+                        "UPDATE main_wallets
+                         SET {$balanceColumn} = {$balanceColumn} - ?
+                         WHERE id = ?",
                         [$payout->net_amount, $mainWallet->id]
                     );
                 }
@@ -374,6 +515,41 @@ class PayoutService
 
     // ─── Reverse Payout ───────────────────────────────────────
 
+    public function escalatePayoutMonitoringFailure(
+        Payout $payout,
+        BlockchainTransaction $blockchainTransaction,
+        string $reason,
+        bool $retryable = false
+    ): void {
+        DB::transaction(function () use ($payout, $blockchainTransaction, $reason, $retryable): void {
+            $blockchainTransaction->update([
+                'status' => 'failed',
+                'error_message' => $reason,
+                'retry_count' => (int) $blockchainTransaction->retry_count + 1,
+            ]);
+
+            $payout->refresh();
+
+            if ($retryable && $payout->retry_count < $payout->max_retries) {
+                $payout->update([
+                    'status' => 'failed',
+                    'failure_reason' => $reason,
+                    'retry_count' => (int) $payout->retry_count + 1,
+                    'next_retry_at' => now()->addMinutes(
+                        SystemSetting::get('payout_retry_delay_minutes', 30)
+                    ),
+                ]);
+                return;
+            }
+
+            $payout->update([
+                'status' => 'manual_review',
+                'failure_reason' => $reason,
+                'next_retry_at' => null,
+            ]);
+        });
+    }
+
     public function reversePayout(Payout $payout, string $reason): void
     {
         DB::transaction(function () use ($payout, $reason) {
@@ -382,10 +558,11 @@ class PayoutService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $currency    = strtolower($payout->currency);
-            $lockedField = "{$currency}_locked";
-            $availField  = "{$currency}_available";
-            $decimals    = $payout->currency === 'USDT' ? 6 : 2;
+            $currency = strtoupper($payout->currency);
+            $currencyLower = strtolower($currency);
+            $lockedField = "{$currencyLower}_locked";
+            $availField  = "{$currencyLower}_available";
+            $decimals    = MerchantSettlementWallet::getDecimals($currency);
 
             $balanceBefore = MoneyService::formatToDecimals($wallet->$availField, $decimals);
             $balanceAfter  = MoneyService::add(
@@ -405,7 +582,7 @@ class PayoutService
 
             SettlementWalletLedger::create([
                 'merchant_id'    => $payout->merchant_id,
-                'currency'       => $payout->currency,
+                'currency'       => $currency,
                 'entry_type'     => 'credit_payout_reversal',
                 'amount'         => MoneyService::formatToDecimals($payout->gross_amount, $decimals),
                 'balance_before' => $balanceBefore,
@@ -444,10 +621,11 @@ class PayoutService
         string                   $amount,
         int                      $payoutId
     ): void {
-        $currencyLower = strtolower($currency);
+        $currencyUpper = strtoupper($currency);
+        $currencyLower = strtolower($currencyUpper);
         $availField    = "{$currencyLower}_available";
         $lockedField   = "{$currencyLower}_locked";
-        $decimals      = $currency === 'USDT' ? 6 : 2;
+        $decimals      = MerchantSettlementWallet::getDecimals($currencyUpper);
 
         $balanceBefore = MoneyService::formatToDecimals($wallet->$availField, $decimals);
 
@@ -497,11 +675,11 @@ class PayoutService
     ): void {
         $settings   = $merchant->payoutSettings;
         $limitField = 'daily_limit_' . strtolower($currency);
+        $decimals   = MerchantSettlementWallet::getDecimals($currency);
         $dailyLimit = MoneyService::formatToDecimals(
             (string) $settings->$limitField,
-            $currency === 'USDT' ? 6 : 2
+            $decimals
         );
-        $decimals   = $currency === 'USDT' ? 6 : 2;
 
         $todayTotal = MoneyService::formatToDecimals(
             (string) Payout::where('merchant_id', $merchant->id)
