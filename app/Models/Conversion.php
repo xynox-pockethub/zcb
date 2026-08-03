@@ -14,6 +14,7 @@ class Conversion extends Model
         'fee_currency', 'fee_amount', 'fee_deduct_from',
         'spread_profit_amount', 'status', 'failure_reason',
         'completed_at', 'two_fa_verified', 'two_fa_verified_at',
+        'payout_mode', 'payout_status', 'payout_reference', 'payout_notes', 'payout_settled_at',
     ];
 
     protected $casts = [
@@ -31,6 +32,7 @@ class Conversion extends Model
         'completed_at'        => 'datetime',
         'two_fa_verified'     => 'boolean',
         'two_fa_verified_at'  => 'datetime',
+        'payout_settled_at'   => 'datetime',
     ];
 
     public function merchant()

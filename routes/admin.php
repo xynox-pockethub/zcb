@@ -140,6 +140,11 @@ Route::prefix('admin')->name('admin.')->group(function () {
             Route::post('/{batchId}/to-treasury',  [SettlementController::class, 'moveHeldToTreasury'])->name('to-treasury');
         });
 
+        Route::prefix('conversions')->name('conversions.')->group(function () {
+            Route::post('/{conversionUuid}/bank-settlement', [MerchantController::class, 'settleConvertedInrBankSettlement'])
+                ->name('bank-settlement');
+        });
+
         // ── System Settings ───────────────────────────────────
         Route::prefix('settings')->name('settings.')->group(function () {
             Route::get('/',        [WalletController::class, 'settings'])->name('index');

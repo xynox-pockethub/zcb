@@ -67,6 +67,8 @@ class ExchangeService
 
             // Obtain pricing preview using existing rate service
             $preview = $this->rateService->calculatePreview($merchant->id, 'usdt_to_inr', $fromAmountStr);
+            $config = MerchantExchangeConfig::where('merchant_id', $merchant->id)->first();
+            $settlementMode = $config?->usdt_to_inr_settlement_mode ?? 'instant_pay';
 
             // Reuse same bookkeeping as executeUsdtToInr but debit treasury instead of merchant USDT
             $inrDecimals = 2;
@@ -106,6 +108,10 @@ class ExchangeService
                 'status'              => 'processing',
                 'two_fa_verified'     => true,
                 'two_fa_verified_at'  => now(),
+                'payout_mode'         => $settlementMode,
+                'payout_status'       => $settlementMode === 'bank_settlement'
+                    ? 'pending_settlement'
+                    : 'ready_withdrawal',
             ]);
 
             // Debit treasury cached USDT balance and create TreasuryLedger
@@ -133,30 +139,53 @@ class ExchangeService
                 'created_by'         => 'system',
             ]);
 
-            // Credit merchant INR (use merchant settlement wallet and ledger for parity)
+            // Credit merchant INR based on settlement mode.
             $wallet = MerchantSettlementWallet::where('merchant_id', $merchant->id)->lockForUpdate()->firstOrFail();
-            $inrBefore = MoneyService::formatToDecimals($wallet->inr_available, 2);
+            if ($settlementMode === 'bank_settlement') {
+                $inrPendingBefore = MoneyService::formatToDecimals($wallet->inr_pending, 2);
+                DB::statement(
+                    'UPDATE merchant_settlement_wallets
+                     SET inr_pending = inr_pending + ?, inr_total_converted = inr_total_converted + ?
+                     WHERE merchant_id = ?',
+                    [$netInrStr, $netInrStr, $merchant->id]
+                );
 
-            DB::statement(
-                'UPDATE merchant_settlement_wallets
-                 SET inr_available = inr_available + ?, inr_total_received = inr_total_received + ?, inr_total_converted = inr_total_converted + ?
-                 WHERE merchant_id = ?',
-                [$netInrStr, $netInrStr, $netInrStr, $merchant->id]
-            );
+                SettlementWalletLedger::create([
+                    'merchant_id'    => $merchant->id,
+                    'currency'       => 'INR',
+                    'entry_type'     => 'credit_conversion_in',
+                    'amount'         => $netInrStr,
+                    'balance_before' => $inrPendingBefore,
+                    'balance_after'  => MoneyService::add($inrPendingBefore, $netInrStr, 2),
+                    'reference_type' => 'conversion',
+                    'reference_id'   => $conversion->id,
+                    'reference_uuid' => $conversion->uuid,
+                    'description'    => "INR conversion pending bank settlement",
+                    'created_by'     => 'system',
+                ]);
+            } else {
+                $inrBefore = MoneyService::formatToDecimals($wallet->inr_available, 2);
+                DB::statement(
+                    'UPDATE merchant_settlement_wallets
+                     SET inr_available = inr_available + ?, inr_total_received = inr_total_received + ?, inr_total_converted = inr_total_converted + ?
+                     WHERE merchant_id = ?',
+                    [$netInrStr, $netInrStr, $netInrStr, $merchant->id]
+                );
 
-            SettlementWalletLedger::create([
-                'merchant_id'    => $merchant->id,
-                'currency'       => 'INR',
-                'entry_type'     => 'credit_conversion_in',
-                'amount'         => $netInrStr,
-                'balance_before' => $inrBefore,
-                'balance_after'  => MoneyService::add($inrBefore, $netInrStr, 2),
-                'reference_type' => 'conversion',
-                'reference_id'   => $conversion->id,
-                'reference_uuid' => $conversion->uuid,
-                'description'    => "INR credited from conversion deposit",
-                'created_by'     => 'system',
-            ]);
+                SettlementWalletLedger::create([
+                    'merchant_id'    => $merchant->id,
+                    'currency'       => 'INR',
+                    'entry_type'     => 'credit_conversion_in',
+                    'amount'         => $netInrStr,
+                    'balance_before' => $inrBefore,
+                    'balance_after'  => MoneyService::add($inrBefore, $netInrStr, 2),
+                    'reference_type' => 'conversion',
+                    'reference_id'   => $conversion->id,
+                    'reference_uuid' => $conversion->uuid,
+                    'description'    => "INR credited from conversion deposit",
+                    'created_by'     => 'system',
+                ]);
+            }
 
             // INR pool debit + fee credit (reuse existing helper)
             $this->processInrPoolForConversion($inrPool, $grossInrStr, $feeAmountStr, $conversion, $merchant->id);
@@ -186,6 +215,14 @@ class ExchangeService
             throw new \InvalidArgumentException("Unsupported direction: {$direction}");
         }
 
+        $accountType = strtolower((string) $merchant->account_type);
+        if ($accountType === 'usdt' && $direction !== 'usdt_to_inr') {
+            throw new \InvalidArgumentException('USDT merchants can only convert USDT to INR.');
+        }
+        if ($accountType === 'inr' && $direction !== 'inr_to_usdt') {
+            throw new \InvalidArgumentException('INR merchants can only convert INR to USDT.');
+        }
+
         $config    = MerchantExchangeConfig::where('merchant_id', $merchant->id)->first();
         $dirConfig = $config?->getConfigFor($direction);
 
@@ -213,6 +250,9 @@ class ExchangeService
         $preview = $this->rateService->calculatePreview(
             $merchant->id, $direction, $fromAmountStr
         );
+        if ($direction === 'usdt_to_inr') {
+            $preview['settlement_mode'] = $dirConfig['settlement_mode'] ?? 'instant_pay';
+        }
 
         return match (true) {
             $direction === 'usdt_to_inr'
@@ -220,12 +260,6 @@ class ExchangeService
 
             $direction === 'inr_to_usdt'
                 => $this->executeInrToUsdt($merchant, $fromAmountStr, $preview),
-
-            in_array($direction, ['bnb_to_inr', 'trx_to_inr', 'eth_to_inr'])
-                => $this->executeNativeToInr($merchant, $direction, $fromAmountStr, $preview),
-
-            in_array($direction, ['inr_to_bnb', 'inr_to_trx', 'inr_to_eth'])
-                => $this->executeInrToNative($merchant, $direction, $fromAmountStr, $preview),
 
             default => throw new \InvalidArgumentException("Unsupported direction: {$direction}"),
         };
@@ -306,6 +340,10 @@ class ExchangeService
                 'status'              => 'processing',
                 'two_fa_verified'     => true,
                 'two_fa_verified_at'  => now(),
+                'payout_mode'         => $preview['settlement_mode'] ?? 'instant_pay',
+                'payout_status'       => ($preview['settlement_mode'] ?? 'instant_pay') === 'bank_settlement'
+                    ? 'pending_settlement'
+                    : 'ready_withdrawal',
             ]);
 
             // Debit USDT
@@ -332,31 +370,59 @@ class ExchangeService
                 'created_by'     => 'system',
             ]);
 
-            // Credit INR
+            // Credit INR based on settlement mode for USDT merchants:
+            // - instant_pay: credit available (merchant can request INR withdrawal placeholder)
+            // - bank_settlement: keep in pending until admin marks external settlement as paid
             $wallet->refresh();
-            $inrBefore = MoneyService::formatToDecimals($wallet->inr_available, 2);
-            DB::statement(
-                'UPDATE merchant_settlement_wallets
-                SET inr_available = inr_available + ?,
-                    inr_total_received = inr_total_received + ?,
-                    inr_total_converted = inr_total_converted + ?
-                WHERE merchant_id = ?',
-                [$netInrStr, $netInrStr, $netInrStr, $merchant->id]
-            );
+            $settlementMode = $preview['settlement_mode'] ?? 'instant_pay';
+            if ($settlementMode === 'bank_settlement') {
+                $inrPendingBefore = MoneyService::formatToDecimals($wallet->inr_pending, 2);
+                DB::statement(
+                    'UPDATE merchant_settlement_wallets
+                    SET inr_pending = inr_pending + ?,
+                        inr_total_converted = inr_total_converted + ?
+                    WHERE merchant_id = ?',
+                    [$netInrStr, $netInrStr, $merchant->id]
+                );
 
-            SettlementWalletLedger::create([
-                'merchant_id'    => $merchant->id,
-                'currency'       => 'INR',
-                'entry_type'     => 'credit_conversion_in',
-                'amount'         => $netInrStr,
-                'balance_before' => $inrBefore,
-                'balance_after'  => MoneyService::add($inrBefore, $netInrStr, 2),
-                'reference_type' => 'conversion',
-                'reference_id'   => $conversion->id,
-                'reference_uuid' => $conversion->uuid,
-                'description'    => "INR received from USDT→INR",
-                'created_by'     => 'system',
-            ]);
+                SettlementWalletLedger::create([
+                    'merchant_id'    => $merchant->id,
+                    'currency'       => 'INR',
+                    'entry_type'     => 'credit_conversion_in',
+                    'amount'         => $netInrStr,
+                    'balance_before' => $inrPendingBefore,
+                    'balance_after'  => MoneyService::add($inrPendingBefore, $netInrStr, 2),
+                    'reference_type' => 'conversion',
+                    'reference_id'   => $conversion->id,
+                    'reference_uuid' => $conversion->uuid,
+                    'description'    => "INR conversion pending bank settlement",
+                    'created_by'     => 'system',
+                ]);
+            } else {
+                $inrBefore = MoneyService::formatToDecimals($wallet->inr_available, 2);
+                DB::statement(
+                    'UPDATE merchant_settlement_wallets
+                    SET inr_available = inr_available + ?,
+                        inr_total_received = inr_total_received + ?,
+                        inr_total_converted = inr_total_converted + ?
+                    WHERE merchant_id = ?',
+                    [$netInrStr, $netInrStr, $netInrStr, $merchant->id]
+                );
+
+                SettlementWalletLedger::create([
+                    'merchant_id'    => $merchant->id,
+                    'currency'       => 'INR',
+                    'entry_type'     => 'credit_conversion_in',
+                    'amount'         => $netInrStr,
+                    'balance_before' => $inrBefore,
+                    'balance_after'  => MoneyService::add($inrBefore, $netInrStr, 2),
+                    'reference_type' => 'conversion',
+                    'reference_id'   => $conversion->id,
+                    'reference_uuid' => $conversion->uuid,
+                    'description'    => "INR received from USDT→INR",
+                    'created_by'     => 'system',
+                ]);
+            }
 
             // INR pool debit + fee credit
             $this->processInrPoolForConversion($inrPool, $grossInrStr, $feeAmountStr, $conversion, $merchant->id);
@@ -435,6 +501,8 @@ class ExchangeService
                 'status'              => 'processing',
                 'two_fa_verified'     => true,
                 'two_fa_verified_at'  => now(),
+                'payout_mode'         => 'onchain_withdrawal',
+                'payout_status'       => 'processing',
             ]);
 
             // Debit INR
@@ -1163,6 +1231,10 @@ class ExchangeService
             'effective_rate' => MoneyService::formatToDecimals($conversion->effective_rate, 6),
             'fee_amount'     => MoneyService::formatToDecimals($conversion->fee_amount, $feeDecimals),
             'fee_currency'   => $conversion->fee_currency,
+            'payout_mode'    => $conversion->payout_mode,
+            'payout_status'  => $conversion->payout_status,
+            'payout_reference' => $conversion->payout_reference,
+            'payout_settled_at' => $conversion->payout_settled_at,
             'completed_at'   => $conversion->completed_at,
         ]);
 
@@ -1184,12 +1256,6 @@ class ExchangeService
         return match ($direction) {
             'usdt_to_inr' => 'USDT',
             'inr_to_usdt' => 'INR',
-            'bnb_to_inr'  => 'BNB',
-            'trx_to_inr'  => 'TRX',
-            'eth_to_inr'  => 'ETH',
-            'inr_to_bnb'  => 'INR',
-            'inr_to_trx'  => 'INR',
-            'inr_to_eth'  => 'INR',
             default       => throw new \InvalidArgumentException("Unknown direction: {$direction}"),
         };
     }
@@ -1209,12 +1275,6 @@ class ExchangeService
         return match ($direction) {
             'usdt_to_inr' => SystemSetting::get('exchange_min_usdt', '10'),
             'inr_to_usdt' => SystemSetting::get('exchange_min_inr', '500'),
-            'bnb_to_inr'  => SystemSetting::get('exchange_min_bnb', '0.01'),
-            'trx_to_inr'  => SystemSetting::get('exchange_min_trx', '10'),
-            'eth_to_inr'  => SystemSetting::get('exchange_min_eth', '0.005'),
-            'inr_to_bnb'  => SystemSetting::get('exchange_min_inr_to_bnb', '500'),
-            'inr_to_trx'  => SystemSetting::get('exchange_min_inr_to_trx', '500'),
-            'inr_to_eth'  => SystemSetting::get('exchange_min_inr_to_eth', '500'),
             default       => '0',
         };
     }

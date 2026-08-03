@@ -12,7 +12,10 @@ use App\Models\MerchantSettlementTiming;
 use App\Models\MerchantWithdrawalAddress;
 use App\Models\Payout;
 use App\Models\PaymentOrder;
+use App\Models\Conversion;
+use App\Models\MerchantSettlementWallet;
 use App\Services\PaymentService;
+use App\Services\MoneyService;
 use Illuminate\Support\Facades\Log;
 use App\Models\SettlementTimingAudit;
 use App\Models\AdminAuditLog;
@@ -677,6 +680,7 @@ class MerchantController extends Controller
             'usdt_to_inr_fee_fixed'       => ['sometimes', 'numeric', 'min:0'],
             'usdt_to_inr_fee_deduct_from' => ['sometimes', 'in:input,output'],
             'usdt_to_inr_min_amount'      => ['sometimes', 'numeric', 'min:1'],
+            'usdt_to_inr_settlement_mode' => ['sometimes', 'in:instant_pay,bank_settlement'],
 
             // INR → USDT (existing)
             'inr_to_usdt_enabled'         => ['sometimes', 'boolean'],
@@ -749,6 +753,34 @@ class MerchantController extends Controller
             'inr_to_eth_min_amount'       => ['sometimes', 'numeric', 'min:100'],
         ]);
 
+        $removedPrefixes = [
+            'bnb_to_inr_',
+            'trx_to_inr_',
+            'eth_to_inr_',
+            'inr_to_bnb_',
+            'inr_to_trx_',
+            'inr_to_eth_',
+        ];
+        $unsupportedKeys = [];
+        foreach (array_keys($request->all()) as $key) {
+            foreach ($removedPrefixes as $prefix) {
+                if (\Illuminate\Support\Str::startsWith($key, $prefix)) {
+                    $unsupportedKeys[] = $key;
+                    break;
+                }
+            }
+        }
+        if (!empty($unsupportedKeys)) {
+            return response()->json([
+                'success' => false,
+                'error' => [
+                    'code' => 'UNSUPPORTED_EXCHANGE_FIELDS',
+                    'message' => 'Native coin exchange fields are no longer supported.',
+                    'fields' => $unsupportedKeys,
+                ],
+            ], 422);
+        }
+
         $admin    = $request->attributes->get('admin');
         $merchant = \App\Models\Merchant::findOrFail($id);
         $oldConfig= $merchant->exchangeConfig?->toArray();
@@ -760,7 +792,7 @@ class MerchantController extends Controller
                     // All 40 fields across 5 directions
                     'usdt_to_inr_enabled', 'usdt_to_inr_rate_offset', 'usdt_to_inr_spread_pct',
                     'usdt_to_inr_fee_type', 'usdt_to_inr_fee_percentage', 'usdt_to_inr_fee_fixed',
-                    'usdt_to_inr_fee_deduct_from', 'usdt_to_inr_min_amount',
+                    'usdt_to_inr_fee_deduct_from', 'usdt_to_inr_min_amount', 'usdt_to_inr_settlement_mode',
                     'inr_to_usdt_enabled', 'inr_to_usdt_rate_offset', 'inr_to_usdt_spread_pct',
                     'inr_to_usdt_fee_type', 'inr_to_usdt_fee_percentage', 'inr_to_usdt_fee_fixed',
                     'inr_to_usdt_fee_deduct_from', 'inr_to_usdt_min_amount',
@@ -798,6 +830,102 @@ class MerchantController extends Controller
             'success' => true,
             'message' => 'Exchange configuration updated',
             'data'    => $merchant->fresh()->exchangeConfig,
+        ]);
+    }
+
+    public function settleConvertedInrBankSettlement(Request $request, string $conversionUuid): JsonResponse
+    {
+        $request->validate([
+            'reason' => ['required', 'string', 'max:500'],
+            'bank_reference' => ['sometimes', 'string', 'max:255'],
+        ]);
+
+        $admin = $request->attributes->get('admin');
+
+        try {
+            DB::transaction(function () use ($conversionUuid, $request, $admin) {
+                $conversion = Conversion::where('uuid', $conversionUuid)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($conversion->from_currency !== 'USDT' || $conversion->to_currency !== 'INR') {
+                    abort(422, 'Only USDT to INR conversions can be bank-settled.');
+                }
+
+                if (($conversion->payout_mode ?? null) !== 'bank_settlement') {
+                    abort(422, 'This conversion is not in bank settlement mode.');
+                }
+
+                if (($conversion->payout_status ?? null) === 'settled') {
+                    abort(409, 'This conversion is already settled.');
+                }
+
+                $wallet = MerchantSettlementWallet::where('merchant_id', $conversion->merchant_id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $amount = MoneyService::formatToDecimals((string) $conversion->to_amount, 2);
+                $pendingBefore = MoneyService::formatToDecimals((string) $wallet->inr_pending, 2);
+
+                if (MoneyService::compare($pendingBefore, $amount, 2) < 0) {
+                    abort(422, "Insufficient INR pending balance for settlement. Pending: {$pendingBefore}, required: {$amount}");
+                }
+
+                DB::statement(
+                    'UPDATE merchant_settlement_wallets
+                     SET inr_pending = inr_pending - ?,
+                         inr_total_withdrawn = inr_total_withdrawn + ?
+                     WHERE merchant_id = ?',
+                    [$amount, $amount, $conversion->merchant_id]
+                );
+
+                $pendingAfter = MoneyService::sub($pendingBefore, $amount, 2);
+
+                \App\Models\SettlementWalletLedger::create([
+                    'merchant_id'    => $conversion->merchant_id,
+                    'currency'       => 'INR',
+                    'entry_type'     => 'debit_bank_settlement_out',
+                    'amount'         => $amount,
+                    'balance_before' => $pendingBefore,
+                    'balance_after'  => $pendingAfter,
+                    'reference_type' => 'conversion',
+                    'reference_id'   => $conversion->id,
+                    'reference_uuid' => $conversion->uuid,
+                    'description'    => 'External bank settlement recorded by admin',
+                    'created_by'     => 'admin:' . $admin->id,
+                ]);
+
+                $conversion->update([
+                    'payout_status'     => 'settled',
+                    'payout_reference'  => $request->bank_reference,
+                    'payout_notes'      => $request->reason,
+                    'payout_settled_at' => now(),
+                ]);
+            });
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error'   => ['code' => 'NOT_FOUND', 'message' => 'Conversion not found'],
+            ], 404);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => ['code' => 'VALIDATION_ERROR', 'message' => $e->getMessage()],
+            ], $e->getStatusCode());
+        }
+
+        $admin->log('conversion_bank_settlement_recorded', [
+            'entity_type' => 'conversion',
+            'new_values'  => [
+                'conversion_uuid' => $conversionUuid,
+                'reason' => $request->reason,
+                'bank_reference' => $request->bank_reference ?? null,
+            ],
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Conversion bank settlement recorded successfully.',
         ]);
     }
 

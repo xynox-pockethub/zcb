@@ -61,7 +61,10 @@ class PollTreasuryPayoutKmsAndConfirm implements ShouldQueue
         if (!$txHash) {
             Log::error('PollTreasuryPayoutKmsAndConfirm: KMS did not yield tx id', ['kms_ref' => $this->kmsRef]);
             if ($btx) $btx->update(['status' => 'failed', 'error_message' => 'KMS did not yield tx id']);
-            Conversion::whereKey($this->conversionId)->update(['status' => 'manual_review']);
+            Conversion::whereKey($this->conversionId)->update([
+                'status' => 'manual_review',
+                'payout_status' => 'manual_review',
+            ]);
             // Optionally revert treasury reservation here — manual ops preferred
             return;
         }
@@ -117,7 +120,11 @@ class PollTreasuryPayoutKmsAndConfirm implements ShouldQueue
                         }
 
                         // Mark conversion complete
-                        Conversion::whereKey($this->conversionId)->update(['status' => 'completed', 'completed_at' => now()]);
+                        Conversion::whereKey($this->conversionId)->update([
+                            'status' => 'completed',
+                            'completed_at' => now(),
+                            'payout_status' => 'ready_withdrawal',
+                        ]);
                     });
 
                     Log::info('PollTreasuryPayoutKmsAndConfirm: payout confirmed and conversion completed', ['conversion_id' => $this->conversionId, 'tx_hash' => $txHash]);
@@ -125,7 +132,10 @@ class PollTreasuryPayoutKmsAndConfirm implements ShouldQueue
                 } catch (\Throwable $e) {
                     Log::error('PollTreasuryPayoutKmsAndConfirm: finalize failed', ['error' => $e->getMessage()]);
                     if ($btx) $btx->update(['status' => 'failed', 'error_message' => $e->getMessage()]);
-                    Conversion::whereKey($this->conversionId)->update(['status' => 'manual_review']);
+                    Conversion::whereKey($this->conversionId)->update([
+                        'status' => 'manual_review',
+                        'payout_status' => 'manual_review',
+                    ]);
                     return;
                 }
             }
@@ -135,13 +145,19 @@ class PollTreasuryPayoutKmsAndConfirm implements ShouldQueue
 
         // Confirm timeout
         if ($btx) $btx->update(['status' => 'failed', 'error_message' => 'Confirmations timeout']);
-        Conversion::whereKey($this->conversionId)->update(['status' => 'manual_review']);
+        Conversion::whereKey($this->conversionId)->update([
+            'status' => 'manual_review',
+            'payout_status' => 'manual_review',
+        ]);
         Log::error('PollTreasuryPayoutKmsAndConfirm: confirmations not reached in time', ['conversion_id' => $this->conversionId]);
     }
 
     public function failed(\Throwable $exception): void
     {
         Log::error('PollTreasuryPayoutKmsAndConfirm job failed permanently', ['conversion_id' => $this->conversionId, 'error' => $exception->getMessage()]);
-        Conversion::whereKey($this->conversionId)->update(['status' => 'manual_review']);
+        Conversion::whereKey($this->conversionId)->update([
+            'status' => 'manual_review',
+            'payout_status' => 'manual_review',
+        ]);
     }
 }
