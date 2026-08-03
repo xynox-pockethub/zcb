@@ -15,6 +15,7 @@ use App\Models\SettlementWalletLedger;
 use App\Models\SystemSetting;
 use App\Models\TreasuryLedger;
 use App\Models\TreasuryWallet;
+use App\Models\MainWallet;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -460,54 +461,72 @@ class ExchangeService
                 'created_by'     => 'system',
             ]);
 
-            // Credit USDT
-            $wallet->refresh();
-            $usdtBefore = MoneyService::formatToDecimals($wallet->usdt_available, 6);
-            DB::statement(
-                'UPDATE merchant_settlement_wallets
-                SET usdt_available = usdt_available + ?,
-                    usdt_total_received = usdt_total_received + ?,
-                    usdt_total_converted = usdt_total_converted + ?
-                WHERE merchant_id = ?',
-                [$netUsdtStr, $netUsdtStr, $netUsdtStr, $merchant->id]
-            );
+            // Instead of crediting merchant immediately, create an on-chain treasury payout.
+            // Create BlockchainTransaction placeholder and call Tatum to initiate a treasury payout.
+            $treasuryWallet = $treasuryWallet; // already obtained above
 
-            SettlementWalletLedger::create([
-                'merchant_id'    => $merchant->id,
-                'currency'       => 'USDT',
-                'entry_type'     => 'credit_conversion_in',
-                'amount'         => $netUsdtStr,
-                'balance_before' => $usdtBefore,
-                'balance_after'  => MoneyService::add($usdtBefore, $netUsdtStr, 6),
-                'reference_type' => 'conversion',
-                'reference_id'   => $conversion->id,
-                'reference_uuid' => $conversion->uuid,
-                'description'    => 'USDT received from INR→USDT',
-                'created_by'     => 'system',
+            $btx = \App\Models\BlockchainTransaction::create([
+                'uuid' => (string) Str::uuid(),
+                'conversion_id' => $conversion->id,
+                'merchant_id' => $merchant->id,
+                'tx_type' => 'treasury_payout',
+                'chain' => $chain,
+                'token' => 'USDT',
+                'from_address' => $treasuryWallet->address,
+            'to_address' => null,
+                'amount' => $grossUsdtStr,
+                'status' => 'broadcasting',
             ]);
 
-            // Debit treasury
+            try {
+            // Determine main wallet recipient for the payout
+            $mainWallet = MainWallet::getLeastLoaded($chain);
+            $tatum = app(\App\Services\TatumService::class);
+
+            // Optionally estimate fee (best-effort)
+            $fee = [];
+            try {
+                $fee = $tatum->estimateEvmTokenFee($chain, $treasuryWallet->address, $mainWallet->address, $grossUsdtStr);
+            } catch (\Throwable $ignore) { /* fallback to empty fee */ }
+
+            $signatureId = $treasuryWallet->tatum_signature_id;
+
+            // Initiate on-chain transfer from treasury -> main wallet
+            $kmsRef = $tatum->sendUsdt($chain, $mainWallet->address, $grossUsdtStr, $signatureId, null, null, $fee);
+
+            // Update blockchain tx with kms ref
+            $btx->update(['kms_tx_ref' => $kmsRef]);
+
+            // Reserve treasury cached balance immediately (reflect reserved funds)
             $treasuryBefore = MoneyService::formatToDecimals($treasuryWallet->cached_usdt_balance, 6);
             DB::statement(
                 'UPDATE treasury_wallets
-                SET cached_usdt_balance = cached_usdt_balance - ?,
-                    balance_updated_at = ?
-                WHERE id = ?',
+                 SET cached_usdt_balance = cached_usdt_balance - ?, balance_updated_at = ?
+                 WHERE id = ?',
                 [$grossUsdtStr, now(), $treasuryWallet->id]
             );
 
             TreasuryLedger::create([
                 'treasury_wallet_id' => $treasuryWallet->id,
                 'chain'              => $chain,
-                'entry_type'         => 'debit_inr_to_usdt_payout',
+                'entry_type'         => 'reserved_inr_to_usdt_payout',
                 'amount'             => $grossUsdtStr,
                 'balance_before'     => $treasuryBefore,
                 'balance_after'      => MoneyService::sub($treasuryBefore, $grossUsdtStr, 6),
-                'reference_type'     => 'payout',
+                'reference_type'     => 'conversion',
                 'reference_id'       => $conversion->id,
-                'description'        => "INR→USDT for merchant #{$merchant->id}",
+                'description'        => "Reserved treasury for INR→USDT payout for merchant #{$merchant->id}",
                 'created_by'         => 'system',
             ]);
+
+            // Dispatch poller to resolve KMS -> txHash and confirm; poller will finalize conversion and credit merchant
+            \App\Jobs\PollTreasuryPayoutKmsAndConfirm::dispatch($kmsRef, $conversion->id, $treasuryWallet->id, $mainWallet->id, $chain, $grossUsdtStr, $netUsdtStr, $merchant->id)->onQueue('payouts');
+
+            } catch (\Throwable $e) {
+            // Rollback conversion and throw
+            $btx->update(['status' => 'failed', 'error_message' => $e->getMessage()]);
+            throw $e;
+            }
 
             // Credit INR pool
             $inrPool    = InrPool::lockForUpdate()->firstOrFail();
