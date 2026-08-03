@@ -156,7 +156,7 @@ class WalletService
     }
 
     // ─── Gas Fee Calculation (USDT only) ─────────────────────
-
+    
     public function calculateGasFee(string $chain): string
     {
         $tracker    = GasFeeTracker::getForChain($chain);
@@ -166,6 +166,77 @@ class WalletService
             MoneyService::mul($singleHop, $multiplier, 8),
             6
         );
+    }
+
+    /**
+     * Allocate an HD deposit address for a ConversionDepositIntent.
+     * Re-uses the same safe two-phase reservation + derive + subscribe flow
+     * used by generateDepositAddress but attaches the address to the intent.
+     */
+    public function allocateHdAddressForConversion(\App\Models\ConversionDepositIntent $intent): HdDepositAddress
+    {
+        // Phase 1: reserve placeholder and hd index atomically
+        $hdAddress = DB::transaction(function () use ($intent) {
+            $masterKey  = HdWalletMasterKey::getActiveForChain($intent->chain);
+            $hdIndex    = $masterKey->getAndIncrementIndex();
+            $mainWallet = MainWallet::getLeastLoaded($intent->chain);
+
+            return HdDepositAddress::create([
+                'conversion_id'         => $intent->conversion_id ?? null,
+                'merchant_id'           => $intent->merchant_id,
+                'main_wallet_id'        => $mainWallet->id,
+                'chain'                 => $intent->chain,
+                'address'               => null,
+                'hd_index'              => $hdIndex,
+                'master_key_id'         => $masterKey->id,
+                'tatum_subscription_id' => null,
+                'status'                => 'pending',
+            ]);
+        });
+
+        // Phase 2: external calls
+        try {
+            $masterKey = HdWalletMasterKey::findOrFail($hdAddress->master_key_id);
+            $address   = $this->tatum->deriveAddress($intent->chain, $masterKey->xpub, $hdAddress->hd_index);
+            $webhookUrl = route('webhooks.tatum');
+
+            // Subscription type depends on whether native coin or token
+            $isNative = TatumService::isNativeCoin($intent->asset ?? 'USDT');
+            if ($isNative) {
+                $subscriptionId = $this->tatum->subscribeToAddressForNative(
+                    $intent->chain, $address, $webhookUrl
+                );
+            } else {
+                $subscriptionId = $this->tatum->subscribeToAddress(
+                    $intent->chain, $address, $webhookUrl
+                );
+            }
+
+            // Phase 3: persist and attach to ConversionDepositIntent
+            DB::transaction(function () use ($hdAddress, $address, $subscriptionId, $intent) {
+                $hdAddress->update([
+                    'address'               => $address,
+                    'tatum_subscription_id' => $subscriptionId,
+                    'status'                => 'active',
+                ]);
+
+                if ($hdAddress->main_wallet_id) {
+                    MainWallet::where('id', $hdAddress->main_wallet_id)
+                        ->increment('pending_sweep_in_count');
+                }
+
+                $intent->update([
+                    'deposit_address' => $address,
+                    'hd_address_id'   => $hdAddress->id,
+                    'status'          => 'awaiting_payment',
+                ]);
+            });
+
+            return $hdAddress->fresh();
+        } catch (\Exception $e) {
+            try { $hdAddress->delete(); } catch (\Exception $inner) { Log::warning($inner->getMessage()); }
+            throw $e;
+        }
     }
 
     public function getSweepGasNative(string $chain): string
