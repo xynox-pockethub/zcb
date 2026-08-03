@@ -264,7 +264,6 @@ class Kernel extends ConsoleKernel
     private function pollIndpayTransactions(): void
     {
         $payins = app(\App\Services\IndpayPaymentService::class);
-        $payouts = app(\App\Services\PayoutService::class);
 
         \App\Models\PaymentOrder::where('inr_provider', 'indpay')
             ->whereIn('status', ['awaiting_payment', 'detecting', 'confirming'])
@@ -272,13 +271,6 @@ class Kernel extends ConsoleKernel
             ->each(function ($order) use ($payins) {
                 try { $payins->verifyAndCredit($order); }
                 catch (\Throwable $e) { Log::warning("Indpay payin poll failed #{$order->id}: " . $e->getMessage()); }
-            });
-
-        \App\Models\Payout::where('currency', 'INR')->where('inr_provider', 'indpay')
-            ->whereIn('status', ['processing', 'in_transit'])->orderBy('id')->limit(50)->get()
-            ->each(function ($payout) use ($payouts) {
-                try { $payouts->verifyIndpayPayout($payout); }
-                catch (\Throwable $e) { Log::warning("Indpay payout poll failed #{$payout->id}: " . $e->getMessage()); }
             });
     }
 

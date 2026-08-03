@@ -34,6 +34,7 @@ class MerchantSettlementTiming extends Model
                 ->next($this->weekly_day)
                 ->setTimeFromTimeString($this->weekly_time)
                 ->setTimezone('UTC'),
+            'manual'  => $confirmedAt->copy()->addYears(100),
             default   => $confirmedAt->copy()->startOfHour()->addHour(),
         };
     }

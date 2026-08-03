@@ -254,6 +254,105 @@ class PayoutServiceNativePayoutTest extends TestCase
         $this->assertSame(3, $btx->fresh()->retry_count);
     }
 
+    public function test_operator_retry_can_requeue_manual_review_payout(): void
+    {
+        $merchant = Merchant::create([
+            'uuid' => (string) Str::uuid(),
+            'account_type' => 'usdt',
+            'business_name' => 'Retry Test Merchant',
+            'email' => 'retry@example.com',
+            'password' => bcrypt('retry-secret'),
+            'status' => 'active',
+        ]);
+
+        MerchantPayoutSetting::create([
+            'merchant_id' => $merchant->id,
+            'min_withdrawal_bnb' => '0',
+            'max_withdrawal_bnb' => '100',
+            'daily_limit_bnb' => '100',
+        ]);
+
+        MerchantSettlementWallet::create([
+            'merchant_id' => $merchant->id,
+            'bnb_available' => '5.000000000000000000',
+            'bnb_locked' => '0',
+            'bnb_pending' => '0',
+        ]);
+
+        $mainWallet = MainWallet::create([
+            'uuid' => (string) Str::uuid(),
+            'label' => 'retry-main',
+            'chain' => 'BEP20',
+            'native_token' => 'BNB',
+            'address' => '0xretrywallet',
+            'tatum_signature_id' => 'sig-retry',
+            'status' => 'active',
+        ]);
+
+        $payout = Payout::create([
+            'uuid' => (string) Str::uuid(),
+            'merchant_id' => $merchant->id,
+            'initiated_by' => 'merchant',
+            'currency' => 'BNB',
+            'gross_amount' => '1.000000',
+            'gas_fee' => '0',
+            'net_amount' => '1.000000',
+            'chain' => 'BEP20',
+            'to_wallet_address' => '0xrecipient',
+            'from_main_wallet_id' => $mainWallet->id,
+            'status' => 'manual_review',
+            'requires_approval' => false,
+            'retry_count' => 0,
+            'max_retries' => 3,
+            'failure_reason' => 'Transaction was dropped from the mempool',
+        ]);
+
+        $staleTx = BlockchainTransaction::create([
+            'uuid' => (string) Str::uuid(),
+            'payout_id' => $payout->id,
+            'tx_type' => 'payout_to_merchant',
+            'chain' => 'BEP20',
+            'token' => 'BNB',
+            'from_address' => '0xfrom',
+            'to_address' => '0xto',
+            'amount' => '1.000000',
+            'tx_hash' => '0xdeadbeef',
+            'status' => 'failed',
+            'required_confirmations' => 1,
+        ]);
+
+        $mockTatum = \Mockery::mock(TatumService::class);
+        $mockTatum->shouldReceive('estimateEvmNativeFee')
+            ->once()
+            ->andReturn(['gas_limit' => 21000, 'gas_price' => '5']);
+        $mockTatum->shouldReceive('sendNative')
+            ->once()
+            ->withArgs(function (string $chain, string $toAddress, string $amount, string $signatureId, array $fee, ?int $nonce) {
+                $this->assertSame('BEP20', $chain);
+                $this->assertSame('0xrecipient', $toAddress);
+                $this->assertSame('1.000000000000000000', $amount);
+                $this->assertSame('sig-retry', $signatureId);
+                $this->assertSame(['gas_limit' => 21000, 'gas_price' => '5'], $fee);
+                $this->assertNotNull($nonce);
+                return true;
+            })
+            ->andReturn('kms-retry-1');
+
+        $this->app->instance(TatumService::class, $mockTatum);
+
+        $service = $this->app->make(PayoutService::class);
+        $service->retryPayoutForManualReview($payout, 7, 'Operator re-ran the payout after manual review');
+
+        $this->assertSame('in_transit', $payout->fresh()->status);
+        $this->assertSame(1, $payout->fresh()->retry_count);
+        $this->assertDatabaseHas('blockchain_transactions', [
+            'payout_id' => $payout->id,
+            'status' => 'broadcasting',
+            'kms_tx_ref' => 'kms-retry-1',
+        ]);
+        $this->assertSame('failed', $staleTx->fresh()->status);
+    }
+
     public function test_process_payout_requires_approval_before_blockchain_dispatch(): void
     {
         $merchant = Merchant::create([

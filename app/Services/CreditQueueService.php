@@ -37,9 +37,7 @@ class CreditQueueService
         }
     }
 
-    // ─── Process Single Batch ─────────────────────────────────
-
-    private function processBatch(CreditBatch $batch): void
+    public function processBatch(CreditBatch $batch): void
     {
         Log::info("Processing credit batch #{$batch->id}", [
             'merchant_id'  => $batch->merchant_id,
@@ -144,6 +142,15 @@ class CreditQueueService
             $wallet->refresh();
             $balanceAfterStr = MoneyService::formatToDecimals($wallet->$availField, $precision);
 
+            // Determine release_context if present (persisted by admin on manual release)
+            $releaseContext = $batch->release_context ?? null;
+            $contextSuffix = '';
+            if ($releaseContext && is_array($releaseContext)) {
+                // Keep a short JSON snippet for ledger descriptions
+                $ctx = array_intersect_key($releaseContext, array_flip(['payout_wallet_id','released_by','reason','released_at']));
+                $contextSuffix = ' | release_context: ' . json_encode($ctx);
+            }
+
             // Ledger entry for the credit
             SettlementWalletLedger::create([
                 'merchant_id'    => $batch->merchant_id,
@@ -155,7 +162,7 @@ class CreditQueueService
                 'reference_type' => 'credit_batch',
                 'reference_id'   => $batch->id,
                 'description'    => "Batch credit: {$items->count()} payment(s)" .
-                    ($heldStr !== '0' ? " (held: {$heldStr} {$batch->currency})" : ''),
+                    ($heldStr !== '0' ? " (held: {$heldStr} {$batch->currency})" : '') . $contextSuffix,
                 'created_by'     => 'system',
             ]);
 
@@ -163,6 +170,12 @@ class CreditQueueService
             if (MoneyService::compare($heldStr, '0', $precision) > 0) {
                 $wallet->refresh();
                 $pendBefore = MoneyService::formatToDecimals($wallet->$pendField, $precision);
+
+                // Include release_context in held ledger description if present
+                $holdDesc = "Settlement hold applied by admin: {$batch->hold_reason}";
+                if (!empty($contextSuffix)) {
+                    $holdDesc .= $contextSuffix;
+                }
 
                 SettlementWalletLedger::create([
                     'merchant_id'    => $batch->merchant_id,
@@ -173,7 +186,7 @@ class CreditQueueService
                     'balance_after'  => $pendBefore, // Still in pending, not moved yet
                     'reference_type' => 'credit_batch',
                     'reference_id'   => $batch->id,
-                    'description'    => "Settlement hold applied by admin: {$batch->hold_reason}",
+                    'description'    => $holdDesc,
                     'created_by'     => 'system',
                 ]);
             }
@@ -203,8 +216,11 @@ class CreditQueueService
         $totalStr  = MoneyService::formatToDecimals($batch->total_amount, $precision);
         $creditStr = MoneyService::sub($totalStr, $heldStr, $precision);
 
+        // Include release_context in webhook payload if present
+        $releaseContext = $batch->release_context ?? null;
+
         if (MoneyService::compare($creditStr, '0', $precision) > 0) {
-            $this->webhook->dispatch($batch->merchant_id, 'settlement.credited', [
+            $payload = [
                 'batch_window'          => $batch->batch_window,
                 'currency'              => $batch->currency,
                 'payment_count'         => $batch->payment_count,
@@ -212,7 +228,13 @@ class CreditQueueService
                 'credited_amount'       => $creditStr,
                 'held_amount'           => $heldStr,
                 'new_available_balance' => $wallet?->getAvailable($batch->currency),
-            ]);
+            ];
+
+            if ($releaseContext) {
+                $payload['release_context'] = $releaseContext;
+            }
+
+            $this->webhook->dispatch($batch->merchant_id, 'settlement.credited', $payload);
 
             $this->notification->send(
                 $batch->merchant_id,

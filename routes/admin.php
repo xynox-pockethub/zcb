@@ -50,6 +50,7 @@ Route::prefix('admin')->name('admin.')->group(function () {
         Route::prefix('merchants')->name('merchants.')->group(function () {
             Route::get('/',                         [MerchantController::class, 'index'])->name('index');
             Route::get('/{id}',                     [MerchantController::class, 'show'])->name('show');
+            Route::patch('/{id}',                   [MerchantController::class, 'updateMerchant'])->name('update');
             Route::post('/{id}/suspend',            [MerchantController::class, 'suspend'])->name('suspend');
             Route::post('/{id}/unsuspend',          [MerchantController::class, 'unsuspend'])->name('unsuspend');
             Route::post('/{id}/adjust-balance',     [MerchantController::class, 'adjustBalance'])->name('adjust-balance');
@@ -69,9 +70,11 @@ Route::prefix('admin')->name('admin.')->group(function () {
 
         // ── Payouts ───────────────────────────────────────────
         Route::prefix('payouts')->name('payouts.')->group(function () {
-            Route::get('/',              [MerchantController::class, 'pendingPayouts'])->name('index');
-            Route::post('/{id}/approve',[MerchantController::class, 'approvePayout'])->name('approve');
-            Route::post('/{id}/reject', [MerchantController::class, 'rejectPayout'])->name('reject');
+            Route::get('/',                          [MerchantController::class, 'pendingPayouts'])->name('index');
+            Route::get('/manual-review',            [MerchantController::class, 'manualReviewPayouts'])->name('manual-review');
+            Route::post('/{id}/approve',            [MerchantController::class, 'approvePayout'])->name('approve');
+            Route::post('/{id}/reject',             [MerchantController::class, 'rejectPayout'])->name('reject');
+            Route::post('/{id}/manual-review',      [MerchantController::class, 'resolveManualReviewPayout'])->name('manual-review.resolve');
         });
 
         // ── Wallets ───────────────────────────────────────────
@@ -132,6 +135,8 @@ Route::prefix('admin')->name('admin.')->group(function () {
             Route::get('/{batchId}',               [SettlementController::class, 'showSettlement'])->name('show');
             Route::post('/{batchId}/hold',         [SettlementController::class, 'holdSettlement'])->name('hold');
             Route::post('/{batchId}/release',      [SettlementController::class, 'releaseHold'])->name('release');
+            Route::post('/{batchId}/bank-settlement', [SettlementController::class, 'bankSettlement'])->name('bank-settlement');
+            Route::post('/{batchId}/manual-release', [SettlementController::class, 'manualReleaseSettlement'])->name('manual-release');
             Route::post('/{batchId}/to-treasury',  [SettlementController::class, 'moveHeldToTreasury'])->name('to-treasury');
         });
 

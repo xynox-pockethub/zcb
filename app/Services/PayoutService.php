@@ -22,8 +22,7 @@ class PayoutService
         private TatumService        $tatum,
         private WalletService       $walletService,
         private WebhookService      $webhook,
-        private NotificationService $notification,
-        private IndpayService       $indpay
+        private NotificationService $notification
     ) {}
 
     // ─── Create Payout Request ────────────────────────────────
@@ -34,6 +33,12 @@ class PayoutService
         bool     $twoFaVerified = false
     ): Payout {
         $currency      = strtoupper((string) ($data['currency'] ?? ''));
+        if ($currency === 'INR') {
+            throw new \InvalidArgumentException(
+                'INR payout dispatch is now handled through the admin bank-settlement workflow only. No provider payout API is enabled.'
+            );
+        }
+
         $amountStr     = MoneyService::formatToDecimals(
             (string) $data['amount'],
             MerchantSettlementWallet::getDecimals($currency)
@@ -134,7 +139,9 @@ class PayoutService
             return;
         }
         if ($payout->currency === 'INR') {
-            $this->processIndpayPayout($payout);
+            throw new \RuntimeException(
+                'INR payout dispatch is intentionally disabled. Use the admin bank-settlement / payout-wallet placeholder flow instead.'
+            );
         }
     }
 
@@ -352,74 +359,21 @@ class PayoutService
             throw new \RuntimeException('Payout currency and dispatch currency do not match.');
         }
 
-        if (BlockchainTransaction::where('payout_id', $payout->id)
+        $activeTx = BlockchainTransaction::where('payout_id', $payout->id)
             ->whereIn('status', ['broadcasting', 'confirming', 'confirmed'])
-            ->exists()) {
+            ->exists();
+
+        if ($activeTx) {
             throw new \RuntimeException('Payout has already been dispatched to the blockchain.');
         }
-    }
 
-    /** Initiate a locked INR withdrawal through Indpay. It is never completed
-     * until a separate verified payout-status response is received. */
-    private function processIndpayPayout(Payout $payout): void
-    {
-        try {
-            $account = $payout->bankAccount;
-            if (!$account || !$account->is_verified || !$account->is_active) {
-                throw new \RuntimeException('Verified active bank account is required');
-            }
-            $providerOrderId = 'PO' . now()->format('ymdHis') . strtoupper(Str::random(10));
-            $response = $this->indpay->createPayout([
-                'account_no' => decrypt($account->account_number_encrypted),
-                'ifsc_code' => $account->ifsc_code,
-                'mobile_no' => $payout->merchant->phone ?: '0000000000',
-                'email_id' => $payout->merchant->email,
-                'branch' => $account->branch_name ?: '',
-                'bene_name' => $account->account_holder_name,
-                'bank_name' => $account->bank_name ?: '',
-                'transferType' => 'IMPS',
-                'remark' => 'Platform INR withdrawal ' . $payout->uuid,
-                'order_id' => $providerOrderId,
-                'amount' => MoneyService::formatToDecimals($payout->net_amount, 2),
-            ]);
-            $status = strtoupper((string) ($response['status'] ?? ''));
-            if (!in_array($status, ['PENDING', 'PROCESSING', 'SUCCESS'], true)) {
-                throw new \RuntimeException('Indpay rejected payout request');
-            }
-            $payout->update([
-                'inr_provider' => 'indpay', 'indpay_order_id' => $providerOrderId,
-                'indpay_txn_id' => $response['txn_id'] ?? null,
-                'indpay_raw_response' => $response,
-                'status' => $status === 'SUCCESS' ? 'processing' : 'in_transit',
-            ]);
-        } catch (\Throwable $e) {
-            $this->reversePayout($payout->fresh(), 'INR provider initiation failed');
-            Log::error('Indpay payout initiation failed', ['payout_id' => $payout->id, 'error' => $e->getMessage()]);
-        }
-    }
+        $staleTxExists = BlockchainTransaction::where('payout_id', $payout->id)
+            ->whereIn('status', ['dropped', 'reorged', 'reverted', 'ambiguous', 'failed'])
+            ->exists();
 
-    /** Poll Indpay before marking an INR payout completed. */
-    public function verifyIndpayPayout(Payout $payout): Payout
-    {
-        if ($payout->currency !== 'INR' || $payout->inr_provider !== 'indpay' || blank($payout->indpay_order_id)) {
-            throw new \InvalidArgumentException('Not an Indpay INR payout');
+        if ($staleTxExists && in_array($payout->status, ['manual_review', 'failed'], true)) {
+            return;
         }
-        if (in_array($payout->status, ['completed', 'reversed', 'rejected'])) return $payout;
-        $response = $this->indpay->payoutStatus($payout->indpay_order_id);
-        $status = strtoupper((string) ($response['status'] ?? ''));
-        if ($status === 'SUCCESS') {
-            $amount = MoneyService::formatToDecimals((string) ($response['amount'] ?? '0'), 2);
-            $expected = MoneyService::formatToDecimals($payout->net_amount, 2);
-            $utr = (string) ($response['utr'] ?? '');
-            if (MoneyService::compare($amount, $expected, 2) !== 0 || blank($utr)) {
-                throw new \RuntimeException('Indpay payout success response has invalid amount or missing UTR');
-            }
-            $payout->update(['indpay_utr' => $utr, 'indpay_raw_response' => $response, 'provider_verified_at' => now()]);
-            $this->completePayout($payout->fresh(), $utr);
-        } elseif ($status === 'FAILED') {
-            $this->reversePayout($payout, 'Indpay marked payout failed');
-        }
-        return $payout->fresh();
     }
 
     // ─── Complete Payout ──────────────────────────────────────
@@ -588,6 +542,36 @@ class PayoutService
             retryable: false,
             transactionStatus: $transactionStatus
         );
+    }
+
+    public function retryPayoutForManualReview(
+        Payout $payout,
+        int $operatorId,
+        ?string $reason = null
+    ): void {
+        if (!in_array($payout->status, ['manual_review', 'failed'], true)) {
+            throw new \InvalidArgumentException('Only manual-review or failed payouts can be retried by an operator.');
+        }
+
+        if ($payout->retry_count >= $payout->max_retries) {
+            throw new \RuntimeException('Payout retry limit has already been reached.');
+        }
+
+        $payout->update([
+            'status' => 'approved',
+            'failure_reason' => null,
+            'approved_by' => $operatorId,
+            'approved_at' => now(),
+            'next_retry_at' => null,
+            'requires_approval' => false,
+            'retry_count' => (int) $payout->retry_count + 1,
+        ]);
+
+        if (!blank($reason)) {
+            $payout->failure_reason = $reason;
+        }
+
+        $this->processPayout($payout->fresh());
     }
 
     public function reversePayout(Payout $payout, string $reason): void

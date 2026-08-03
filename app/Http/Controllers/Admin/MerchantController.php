@@ -84,6 +84,82 @@ class MerchantController extends Controller
         ]);
     }
 
+    // ─── Update Merchant Profile ─────────────────────────────
+
+    public function updateMerchant(Request $request, int $id): JsonResponse
+    {
+        $request->validate([
+            'account_type' => ['sometimes', 'in:inr,usdt'],
+            'business_name' => ['sometimes', 'string', 'max:255'],
+            'email' => ['sometimes', 'email', 'max:255', 'unique:merchants,email,' . $id],
+            'phone' => ['sometimes', 'nullable', 'string', 'max:20'],
+            'country' => ['sometimes', 'nullable', 'string', 'max:100'],
+            'timezone' => ['sometimes', 'nullable', 'string', 'max:50'],
+            'status' => ['sometimes', 'in:active,suspended,banned'],
+            'fee_inr_in_inr_out' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'fee_usdt_in_usdt_out' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'webhook_url' => ['sometimes', 'nullable', 'url', 'max:500'],
+            'webhook_secret' => ['sometimes', 'nullable', 'string', 'max:128'],
+        ]);
+
+        $admin    = $request->attributes->get('admin');
+        $merchant = Merchant::findOrFail($id);
+        $oldValues = $merchant->only([
+            'account_type',
+            'business_name',
+            'email',
+            'phone',
+            'country',
+            'timezone',
+            'status',
+            'fee_inr_in_inr_out',
+            'fee_usdt_in_usdt_out',
+            'webhook_url',
+            'webhook_secret',
+        ]);
+
+        $updates = $request->only([
+            'account_type',
+            'business_name',
+            'email',
+            'phone',
+            'country',
+            'timezone',
+            'status',
+            'fee_inr_in_inr_out',
+            'fee_usdt_in_usdt_out',
+            'webhook_url',
+            'webhook_secret',
+        ]);
+
+        if (array_key_exists('status', $updates) && $updates['status'] === 'suspended') {
+            $updates['suspension_reason'] = $request->input('suspension_reason', null);
+            $updates['suspended_at'] = now();
+            $updates['suspended_by'] = $admin->id;
+        }
+
+        if (array_key_exists('status', $updates) && $updates['status'] !== 'suspended') {
+            $updates['suspension_reason'] = null;
+            $updates['suspended_at'] = null;
+            $updates['suspended_by'] = null;
+        }
+
+        $merchant->update($updates);
+
+        $admin->log('merchant_profile_updated', [
+            'entity_type' => 'merchant',
+            'entity_id' => $merchant->id,
+            'old_values' => $oldValues,
+            'new_values' => $updates,
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Merchant profile updated',
+            'data' => $this->formatMerchantDetail($merchant->fresh()),
+        ]);
+    }
+
     // ─── Suspend Merchant ─────────────────────────────────────
 
     public function suspend(Request $request, int $id): JsonResponse
@@ -326,6 +402,8 @@ class MerchantController extends Controller
             ->where('currency', $request->currency)
             ->firstOrFail();
 
+        $newTimingType = $request->input('timing_type', $timing->timing_type);
+
         // Record audit
         SettlementTimingAudit::create([
             'merchant_id'     => $merchant->id,
@@ -338,7 +416,7 @@ class MerchantController extends Controller
             'old_weekly_day'  => $timing->weekly_day,
             'old_weekly_time' => $timing->weekly_time,
             'new_use_custom'  => $request->use_custom_timing,
-            'new_timing_type' => $request->input('timing_type', $timing->timing_type),
+            'new_timing_type' => $newTimingType,
             'new_daily_cutoff'=> $request->daily_cutoff_time,
             'new_weekly_day'  => $request->weekly_day,
             'new_weekly_time' => $request->weekly_time,
@@ -346,7 +424,7 @@ class MerchantController extends Controller
 
         $timing->update([
             'use_custom_timing' => $request->use_custom_timing,
-            'timing_type'       => $request->input('timing_type', $timing->timing_type),
+            'timing_type'       => $newTimingType,
             'daily_cutoff_time' => $request->daily_cutoff_time,
             'weekly_day'        => $request->weekly_day,
             'weekly_time'       => $request->weekly_time,
@@ -362,7 +440,49 @@ class MerchantController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Settlement timing updated',
+            'data'    => [
+                'merchant_id'      => $merchant->id,
+                'currency'         => $request->currency,
+                'use_custom_timing'=> (bool) $request->use_custom_timing,
+                'timing_type'      => $newTimingType,
+                'settlement_mode'  => $this->normalizeSettlementMode($newTimingType),
+                'payout_destination'=> $this->resolvePayoutDestination($newTimingType),
+                'ui_actions'       => $this->buildUiActions($newTimingType),
+            ],
         ]);
+    }
+
+    private function normalizeSettlementMode(string $timingType): string
+    {
+        return match ($timingType) {
+            'manual' => 'manual_release',
+            'instant', 'hourly', 'daily', 'weekly' => 'auto_payout',
+            default => 'auto_payout',
+        };
+    }
+
+    private function resolvePayoutDestination(string $timingType): string
+    {
+        return match ($timingType) {
+            'manual' => 'payout_wallet_placeholder',
+            'instant', 'hourly', 'daily', 'weekly' => 'payout_wallet_placeholder',
+            default => 'payout_wallet_placeholder',
+        };
+    }
+
+    private function buildUiActions(string $timingType): array
+    {
+        if ($timingType === 'manual') {
+            return [
+                'manual_release',
+                'bank_settlement',
+            ];
+        }
+
+        return [
+            'auto_payout',
+            'bank_settlement',
+        ];
     }
 
     // ─── Approve Payout ───────────────────────────────────────
@@ -457,14 +577,14 @@ class MerchantController extends Controller
             'suspension_reason'   => $merchant->suspension_reason,
             'email_verified'      => $merchant->isEmailVerified(),
             'phone_verified'      => $merchant->isPhoneVerified(),
-            'kyc'                 => $merchant->kyc,
-            'wallet'              => $merchant->settlementWallet,
-            'bank_accounts'       => $merchant->bankAccounts,
-            'withdrawal_addresses'=> $merchant->withdrawalAddresses,
-            'payout_settings'     => $merchant->payoutSettings,
-            'exchange_config'     => $merchant->exchangeConfig,
-            'settlement_timing'   => $merchant->settlementTiming,
-            'wallet_assignments'  => $merchant->mainWalletAssignments,
+            'kyc'                 => $merchant->relationLoaded('kyc') ? $merchant->kyc : null,
+            'wallet'              => $merchant->relationLoaded('settlementWallet') ? $merchant->settlementWallet : null,
+            'bank_accounts'       => $merchant->relationLoaded('bankAccounts') ? $merchant->bankAccounts : null,
+            'withdrawal_addresses'=> $merchant->relationLoaded('withdrawalAddresses') ? $merchant->withdrawalAddresses : null,
+            'payout_settings'     => $merchant->relationLoaded('payoutSettings') ? $merchant->payoutSettings : null,
+            'exchange_config'     => $merchant->relationLoaded('exchangeConfig') ? $merchant->exchangeConfig : null,
+            'settlement_timing'   => $merchant->relationLoaded('settlementTiming') ? $merchant->settlementTiming : null,
+            'wallet_assignments'  => $merchant->relationLoaded('mainWalletAssignments') ? $merchant->mainWalletAssignments : null,
             'created_at'          => $merchant->created_at,
         ];
     }
@@ -678,6 +798,108 @@ class MerchantController extends Controller
             'success' => true,
             'message' => 'Exchange configuration updated',
             'data'    => $merchant->fresh()->exchangeConfig,
+        ]);
+    }
+
+    // ── Manual Review Payout Queue ──────────────────────────
+
+    public function manualReviewPayouts(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $payouts = Payout::with([
+                'merchant:id,business_name',
+                'bankAccount:id,payout_id,account_number_masked',
+                'blockchainTransaction:id,payout_id,tx_hash,status,error_message,retry_count',
+            ])
+            ->where('status', 'manual_review')
+            ->orderByDesc('updated_at')
+            ->paginate($request->input('per_page', 20));
+
+        return response()->json([
+            'success' => true,
+            'data'    => [
+                'payouts' => $payouts->map(fn($p) => [
+                    'id'              => $p->id,
+                    'uuid'            => $p->uuid,
+                    'merchant'        => $p->merchant->business_name,
+                    'currency'        => $p->currency,
+                    'gross_amount'    => (string) $p->gross_amount,
+                    'net_amount'      => (string) $p->net_amount,
+                    'chain'           => $p->chain,
+                    'destination'     => $p->to_wallet_address
+                        ?? $p->bankAccount?->account_number_masked,
+                    'failure_reason'  => $p->failure_reason,
+                    'retry_count'     => $p->retry_count,
+                    'max_retries'     => $p->max_retries,
+                    'next_retry_at'   => $p->next_retry_at,
+                    'tx_hash'         => $p->blockchainTransaction?->tx_hash,
+                    'tx_status'       => $p->blockchainTransaction?->status,
+                    'created_at'      => $p->created_at,
+                    'updated_at'      => $p->updated_at,
+                ]),
+                'pagination' => [
+                    'total'        => $payouts->total(),
+                    'current_page' => $payouts->currentPage(),
+                    'last_page'    => $payouts->lastPage(),
+                ],
+            ],
+        ]);
+    }
+
+    public function resolveManualReviewPayout(Request $request, int $payoutId): \Illuminate\Http\JsonResponse
+    {
+        $request->validate([
+            'action' => ['required', 'in:retry,reject'],
+            'reason' => ['sometimes', 'string', 'max:500'],
+        ]);
+
+        $admin  = $request->attributes->get('admin');
+        $payout = Payout::whereIn('status', ['manual_review', 'failed'])
+            ->findOrFail($payoutId);
+
+        if ($request->action === 'retry') {
+            try {
+                app(\App\Services\PayoutService::class)->retryPayoutForManualReview(
+                    $payout,
+                    (int) $admin->id,
+                    $request->reason
+                );
+
+                $admin->log('payout_retried', [
+                    'entity_type' => 'payout',
+                    'entity_id'   => $payout->id,
+                    'new_values'  => ['reason' => $request->reason],
+                ]);
+
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Payout retry re-queued for blockchain dispatch',
+                ]);
+            } catch (\Throwable $e) {
+                return response()->json([
+                    'success' => false,
+                    'error'   => ['code' => 'RETRY_FAILED', 'message' => $e->getMessage()],
+                ], 422);
+            }
+        }
+
+        $reason = $request->reason ?? 'Rejected by operator after manual review.';
+        app(\App\Services\PayoutService::class)->reversePayout($payout, $reason);
+
+        $payout->update([
+            'status'           => 'reversed',
+            'rejected_by'      => $admin->id,
+            'rejection_reason' => $reason,
+        ]);
+
+        $admin->log('payout_manual_review_rejected', [
+            'entity_type' => 'payout',
+            'entity_id'   => $payout->id,
+            'new_values'  => ['reason' => $reason],
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Payout rejected from manual review and funds were reversed',
         ]);
     }
 

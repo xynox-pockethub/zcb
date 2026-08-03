@@ -179,6 +179,11 @@ class Merchant extends Authenticatable
         return !is_null($this->email_verified_at);
     }
 
+    public function isPhoneVerified(): bool
+    {
+        return false;
+    }
+
     public function isKycApproved(): bool
     {
         return $this->kyc?->status === 'approved';

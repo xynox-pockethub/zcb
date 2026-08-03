@@ -66,30 +66,6 @@ class IndpayService
         return $this->post(config('services.indpay.balance_url'), $this->credentials(), 'balance');
     }
 
-    public function createPayout(array $payout): array
-    {
-        $pin = config('services.indpay.transaction_pin');
-        $walletId = config('services.indpay.wallet_id');
-        if (blank($pin) || blank($walletId)) {
-            throw new \RuntimeException('Indpay payout is not configured');
-        }
-        return $this->post(config('services.indpay.payout_url'), array_merge($this->credentials(), [
-            'merchant_secret_key' => config('services.indpay.merchant_secret_key'),
-            'transaction_pin' => $pin,
-            'wallet_id' => $walletId,
-            ...$payout,
-        ]), 'payout');
-    }
-
-    public function payoutStatus(string $orderId): array
-    {
-        $walletId = config('services.indpay.wallet_id');
-        if (blank($walletId)) throw new \RuntimeException('Indpay wallet id is not configured');
-        return $this->post(config('services.indpay.payout_status_url'), array_merge($this->credentials(), [
-            'wallet_id' => $walletId, 'order_id' => $orderId,
-        ]), 'payout status');
-    }
-
     private function post(?string $url, array $payload, string $operation): array
     {
         if (blank($url)) {
