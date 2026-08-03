@@ -32,6 +32,7 @@ class SettlementTimingService
                 ->next($default->weekly_day)
                 ->setTimeFromTimeString($default->weekly_time)
                 ->setTimezone('UTC'),
+            'manual' => $confirmedAt->copy()->addYears(100),
             default => $confirmedAt->copy()->startOfHour()->addHour(),
         };
     }

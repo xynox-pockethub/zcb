@@ -22,34 +22,16 @@ class ExchangeController extends Controller
     private const SUPPORTED_DIRECTIONS = [
         'usdt_to_inr',
         'inr_to_usdt',
-        'bnb_to_inr',
-        'trx_to_inr',
-        'eth_to_inr',
-        'inr_to_bnb',
-        'inr_to_trx',
-        'inr_to_eth',
     ];
 
     private const FROM_CURRENCY = [
         'usdt_to_inr' => 'USDT',
         'inr_to_usdt' => 'INR',
-        'bnb_to_inr'  => 'BNB',
-        'trx_to_inr'  => 'TRX',
-        'eth_to_inr'  => 'ETH',
-        'inr_to_bnb'  => 'INR',
-        'inr_to_trx'  => 'INR',
-        'inr_to_eth'  => 'INR',
     ];
 
     private const TO_CURRENCY = [
         'usdt_to_inr' => 'INR',
         'inr_to_usdt' => 'USDT',
-        'bnb_to_inr'  => 'INR',
-        'trx_to_inr'  => 'INR',
-        'eth_to_inr'  => 'INR',
-        'inr_to_bnb'  => 'BNB',
-        'inr_to_trx'  => 'TRX',
-        'inr_to_eth'  => 'ETH',
     ];
 
     public function __construct(
@@ -77,6 +59,15 @@ class ExchangeController extends Controller
 
         $merchant  = $request->attributes->get('merchant');
         $direction = $request->direction;
+        if (!$this->isDirectionAllowedForMerchant($merchant, $direction)) {
+            return response()->json([
+                'success' => false,
+                'error'   => [
+                    'code'    => 'DIRECTION_NOT_ALLOWED',
+                    'message' => $this->directionRestrictionMessage($merchant),
+                ],
+            ], 422);
+        }
         $currency  = self::FROM_CURRENCY[$direction];
         $decimals  = $this->getDecimals($currency);
 
@@ -205,6 +196,15 @@ class ExchangeController extends Controller
 
         $merchant  = $request->attributes->get('merchant');
         $direction = $request->direction;
+        if (!$this->isDirectionAllowedForMerchant($merchant, $direction)) {
+            return response()->json([
+                'success' => false,
+                'error'   => [
+                    'code'    => 'DIRECTION_NOT_ALLOWED',
+                    'message' => $this->directionRestrictionMessage($merchant),
+                ],
+            ], 422);
+        }
         $currency  = self::FROM_CURRENCY[$direction];
         $decimals  = $this->getDecimals($currency);
         $amountStr = MoneyService::formatToDecimals((string) $request->from_amount, $decimals);
@@ -361,6 +361,10 @@ class ExchangeController extends Controller
             'spread_pct'     => MoneyService::formatToDecimals($conversion->spread_percentage, 4),
             'fee_amount'     => MoneyService::formatToDecimals($conversion->fee_amount, $feeDecimals),
             'fee_currency'   => $conversion->fee_currency,
+            'payout_mode'    => $conversion->payout_mode,
+            'payout_status'  => $conversion->payout_status,
+            'payout_reference' => $conversion->payout_reference,
+            'payout_settled_at' => $conversion->payout_settled_at,
             'status'         => $conversion->status,
             'completed_at'   => $conversion->completed_at,
             'created_at'     => $conversion->created_at,
@@ -392,9 +396,6 @@ class ExchangeController extends Controller
         $settingKey = match ($direction) {
             'usdt_to_inr' => 'exchange_min_usdt',
             'inr_to_usdt' => 'exchange_min_inr',
-            'bnb_to_inr'  => 'exchange_min_bnb',
-            'trx_to_inr'  => 'exchange_min_trx',
-            'eth_to_inr'  => 'exchange_min_eth',
             default       => 'exchange_min_usdt',
         };
 
@@ -402,5 +403,20 @@ class ExchangeController extends Controller
             (string) SystemSetting::get($settingKey, '0'),
             $decimals
         );
+    }
+
+    private function isDirectionAllowedForMerchant($merchant, string $direction): bool
+    {
+        $accountType = strtolower((string) ($merchant->account_type ?? ''));
+        $allowed = $accountType === 'usdt' ? 'usdt_to_inr' : 'inr_to_usdt';
+
+        return $direction === $allowed;
+    }
+
+    private function directionRestrictionMessage($merchant): string
+    {
+        return strtolower((string) ($merchant->account_type ?? '')) === 'usdt'
+            ? 'USDT merchants can only convert USDT to INR.'
+            : 'INR merchants can only convert INR to USDT.';
     }
 }

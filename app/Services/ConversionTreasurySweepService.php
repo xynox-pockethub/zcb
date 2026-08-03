@@ -60,6 +60,13 @@ class ConversionTreasurySweepService
             'sweep_tx_hash' => $sweepTxHash,
         ]);
 
+        // Dispatch conversion completion job to atomically settle merchant INR
+        try {
+            \App\Jobs\CompleteConversionFromIntent::dispatch($intent->id)->onQueue('conversions');
+        } catch (\Throwable $e) {
+            Log::error('Failed to dispatch CompleteConversionFromIntent', ['intent_id' => $intent->id, 'error' => $e->getMessage()]);
+        }
+
         return $intent->fresh();
     }
 }

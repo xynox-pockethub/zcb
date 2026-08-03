@@ -33,7 +33,7 @@ class ProcessTatumWebhook implements ShouldQueue
         public readonly array $payload,
     ) {}
 
-    public function handle(TatumService $tatumService, PaymentService $paymentService): void
+    public function handle(TatumService $tatumService, PaymentService $paymentService, \App\Services\ConversionDepositService $conversionDepositService): void
     {
         $event = TatumWebhookEvent::find($this->eventId);
 
@@ -106,6 +106,27 @@ class ProcessTatumWebhook implements ShouldQueue
 
         $txHash      = $this->payload['txId'] ?? null;
         $blockNumber = (int) ($this->payload['blockNumber'] ?? 0);
+
+        // ── Conversion deposit intent routing (take precedence) ──
+        $conversionIntent = \App\Models\ConversionDepositIntent::where('deposit_address', $address)
+            ->whereIn('status', ['created', 'awaiting_payment', 'detecting', 'confirming', 'sweeping_to_treasury'])
+            ->first();
+
+        if ($conversionIntent) {
+            Log::info('ProcessTatumWebhook: conversion deposit event detected', [
+                'event_id' => $event->id,
+                'intent_id' => $conversionIntent->uuid,
+                'address' => $address,
+                'tx_hash' => $txHash,
+                'amount' => $receivedAmount,
+            ]);
+
+            // Notify conversion service of detection/confirmation
+            $conversionDepositService->markConfirmed($conversionIntent, $txHash ?? '', $receivedAmount);
+
+            $event->markProcessed();
+            return;
+        }
 
         // ── Find payment order ────────────────────────────────
         // Look for order matching address AND currency

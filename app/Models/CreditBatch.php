@@ -14,6 +14,8 @@ class CreditBatch extends Model
         'held_amount', 'released_amount',
         'hold_status', 'hold_reason', 'held_by', 'held_at',
         'status', 'processed_at',
+        // New: persisted release context for admin manual releases
+        'release_context',
     ];
 
     protected $casts = [
@@ -23,6 +25,8 @@ class CreditBatch extends Model
         'batch_window'    => 'datetime',
         'processed_at'    => 'datetime',
         'held_at'         => 'datetime',
+        // Cast release_context JSON to array
+        'release_context' => 'array',
     ];
 
     public function merchant()

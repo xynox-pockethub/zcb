@@ -94,7 +94,7 @@ class PayoutController extends Controller
             'amount'   => $request->amount,
         ];
 
-        if ($currency === 'USDT') {
+        if (in_array($currency, ['USDT', 'BNB', 'TRX', 'ETH'], true)) {
             $mainWallet = $merchant->getMainWalletForChain($request->chain);
 
             if (!$mainWallet) {
@@ -178,7 +178,9 @@ class PayoutController extends Controller
     // FIX: Use MoneyService::formatToDecimals instead of raw (float) cast
     private function formatPayout(Payout $payout, bool $detailed = false): array
     {
-        $decimals = $payout->currency === 'USDT' ? 6 : 2;
+        $decimals = in_array($payout->currency, ['USDT', 'TRX'], true)
+            ? 6
+            : (in_array($payout->currency, ['BNB', 'ETH'], true) ? 18 : 2);
 
         $data = [
             'id'                => $payout->uuid,
@@ -192,7 +194,7 @@ class PayoutController extends Controller
             'completed_at'      => $payout->completed_at,
         ];
 
-        if ($payout->currency === 'USDT') {
+        if (in_array($payout->currency, ['USDT', 'BNB', 'TRX', 'ETH'], true)) {
             $data['chain']      = $payout->chain;
             $data['to_address'] = $payout->to_wallet_address;
         }
@@ -208,7 +210,7 @@ class PayoutController extends Controller
             $data['retry_count']      = $payout->retry_count;
             $data['rejection_reason'] = $payout->rejection_reason;
 
-            if ($payout->currency === 'USDT' && $payout->blockchainTransaction) {
+            if (in_array($payout->currency, ['USDT', 'BNB', 'TRX', 'ETH'], true) && $payout->blockchainTransaction) {
                 $data['tx_hash'] = $payout->blockchainTransaction->tx_hash;
             }
         }

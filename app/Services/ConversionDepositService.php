@@ -43,7 +43,7 @@ class ConversionDepositService
      */
     public function markConfirmed(ConversionDepositIntent $intent, string $txHash, string $receivedAmount): ConversionDepositIntent
     {
-        return DB::transaction(function () use ($intent, $txHash, $receivedAmount) {
+        $updatedIntent = DB::transaction(function () use ($intent, $txHash, $receivedAmount) {
             $intent = ConversionDepositIntent::whereKey($intent->id)->lockForUpdate()->firstOrFail();
             if (in_array($intent->status, ['sweeping_to_treasury', 'ready_to_convert', 'converted'])) {
                 return $intent;
@@ -65,5 +65,15 @@ class ConversionDepositService
             ]);
             return $intent->fresh();
         });
+
+        // Dispatch the conversion -> treasury sweep job outside the DB transaction
+        try {
+            \App\Jobs\SweepConversionToTreasury::dispatch($updatedIntent->id)->onQueue('sweeps');
+        } catch (\Throwable $e) {
+            // Log and allow manual retry — do not fail the confirmation
+            \Log::error('Failed to dispatch SweepConversionToTreasury', ['intent_id' => $updatedIntent->id, 'error' => $e->getMessage()]);
+        }
+
+        return $updatedIntent;
     }
 }

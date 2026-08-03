@@ -3,6 +3,7 @@
 
 namespace App\Console;
 
+use App\Console\Commands\ValidateTatumSandbox;
 use App\Services\MoneyService;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
@@ -10,6 +11,9 @@ use Illuminate\Support\Facades\Log;
 
 class Kernel extends ConsoleKernel
 {
+    protected $commands = [
+        ValidateTatumSandbox::class,
+    ];
     protected function schedule(Schedule $schedule): void
     {
         // ── Every Minute ──────────────────────────────────────
@@ -137,7 +141,7 @@ class Kernel extends ConsoleKernel
     private function checkPayoutConfirmations(): void
     {
         $payouts = \App\Models\Payout::where('status', 'in_transit')
-            ->where('currency', 'USDT')
+            ->whereIn('currency', ['USDT', 'BNB', 'TRX', 'ETH'])
             ->whereNotNull('chain')
             ->get();
 
@@ -162,14 +166,57 @@ class Kernel extends ConsoleKernel
                             'tx_hash' => $status['tx_id'],
                             'status'  => 'confirming',
                         ]);
+                    } else {
+                        $btx->retry_count = (int) $btx->retry_count + 1;
+                        $btx->error_message = 'KMS transaction did not produce a broadcast tx id';
+                        $btx->save();
+
+                        if ($btx->retry_count >= 3) {
+                            $payoutService->escalatePayoutMonitoringFailure(
+                                $payout,
+                                $btx,
+                                'KMS transaction did not produce a broadcast tx id after repeated polling'
+                            );
+                        }
                     }
                     continue;
                 }
 
                 if (!$btx->tx_hash) continue;
 
-                $txBlock = $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
-                if (!$txBlock) continue;
+                $txState = $tatumService->inspectTransactionState($payout->chain, $btx->tx_hash);
+                $txStateName = $txState['state'] ?? 'pending';
+
+                if (in_array($txStateName, ['dropped', 'reorged', 'reverted'], true)) {
+                    $payoutService->handleTransactionMonitoringOutcome($payout, $btx, $txState);
+                    continue;
+                }
+
+                if ($txStateName === 'ambiguous') {
+                    $btx->retry_count = (int) $btx->retry_count + 1;
+                    $btx->error_message = $txState['reason'] ?? 'Transaction outcome could not be determined reliably';
+                    $btx->save();
+
+                    if ($btx->retry_count >= 3) {
+                        $payoutService->handleTransactionMonitoringOutcome($payout, $btx, $txState);
+                    }
+                    continue;
+                }
+
+                $txBlock = $txState['block_number'] ?? $tatumService->getTransactionBlock($payout->chain, $btx->tx_hash);
+                if (!$txBlock) {
+                    $btx->retry_count = (int) $btx->retry_count + 1;
+                    $btx->error_message = $txState['reason'] ?? 'Transaction not found or still pending on-chain';
+                    $btx->save();
+
+                    if ($btx->retry_count >= 3) {
+                        $payoutService->handleTransactionMonitoringOutcome($payout, $btx, [
+                            'state' => 'ambiguous',
+                            'reason' => $txState['reason'] ?? 'Transaction lookup did not return a block number after repeated polling',
+                        ]);
+                    }
+                    continue;
+                }
 
                 $confirmations = $walletService->getConfirmations(
                     $payout->chain, $btx->tx_hash, $txBlock
@@ -217,7 +264,6 @@ class Kernel extends ConsoleKernel
     private function pollIndpayTransactions(): void
     {
         $payins = app(\App\Services\IndpayPaymentService::class);
-        $payouts = app(\App\Services\PayoutService::class);
 
         \App\Models\PaymentOrder::where('inr_provider', 'indpay')
             ->whereIn('status', ['awaiting_payment', 'detecting', 'confirming'])
@@ -225,13 +271,6 @@ class Kernel extends ConsoleKernel
             ->each(function ($order) use ($payins) {
                 try { $payins->verifyAndCredit($order); }
                 catch (\Throwable $e) { Log::warning("Indpay payin poll failed #{$order->id}: " . $e->getMessage()); }
-            });
-
-        \App\Models\Payout::where('currency', 'INR')->where('inr_provider', 'indpay')
-            ->whereIn('status', ['processing', 'in_transit'])->orderBy('id')->limit(50)->get()
-            ->each(function ($payout) use ($payouts) {
-                try { $payouts->verifyIndpayPayout($payout); }
-                catch (\Throwable $e) { Log::warning("Indpay payout poll failed #{$payout->id}: " . $e->getMessage()); }
             });
     }
 

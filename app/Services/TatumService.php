@@ -384,7 +384,8 @@ class TatumService
         string $toAddress,
         $amount,
         string $signatureId,
-        array  $fee = []
+        array  $fee = [],
+        ?int   $nonce = null
     ): string {
         $c               = $this->v3Chain[$chain];
         $nativeDecimals  = $this->nativeDecimals[$chain]; // 18 for BNB/ETH
@@ -396,6 +397,10 @@ class TatumService
             'currency'    => $this->nativeToken[$chain],
             'signatureId' => $signatureId,
         ];
+
+        if ($nonce !== null) {
+            $payload['nonce'] = $nonce;
+        }
 
         if (!empty($fee)) {
             $payload['fee'] = [
@@ -430,12 +435,13 @@ class TatumService
         string $toAddress,
         $amount,
         string $signatureId,
-        array  $fee = []
+        array  $fee = [],
+        ?int   $nonce = null
     ): string {
         return match ($chain) {
             'TRC20' => $this->sendNativeTrx($toAddress, $amount, $signatureId),
             'BEP20',
-            'ERC20' => $this->sendNativeEvm($chain, $toAddress, $amount, $signatureId, $fee),
+            'ERC20' => $this->sendNativeEvm($chain, $toAddress, $amount, $signatureId, $fee, $nonce),
             default => throw new \InvalidArgumentException("Unsupported chain: {$chain}"),
         };
     }
@@ -654,26 +660,88 @@ class TatumService
         return $this->get("/v3/tron/transaction/{$txHash}");
     }
 
+    public function inspectTransactionState(string $chain, string $txHash): array
+    {
+        try {
+            $payload = $chain === 'TRC20'
+                ? $this->getTronTransaction($txHash)
+                : ($this->getEvmTransaction($chain, $txHash)[0] ?? []);
+
+            if ($chain === 'TRC20') {
+                $contractRet = strtoupper((string) ($payload['ret'][0]['contractRet'] ?? ''));
+                $blockNumber = $this->extractBlockNumber($payload);
+
+                if ($contractRet === 'SUCCESS') {
+                    return ['state' => 'confirmed', 'block_number' => $blockNumber, 'reason' => null];
+                }
+
+                if (in_array($contractRet, ['FAILED', 'REVERT', 'OUT_OF_ENERGY', 'NOT_ENOUGH_ENERGY', 'REJECTED'], true)) {
+                    return ['state' => 'reverted', 'block_number' => $blockNumber, 'reason' => 'TRON transaction reverted or failed'];
+                }
+
+                if ($blockNumber !== null) {
+                    return ['state' => 'confirmed', 'block_number' => $blockNumber, 'reason' => null];
+                }
+
+                return ['state' => 'pending', 'block_number' => null, 'reason' => 'TRON transaction has not been mined yet'];
+            }
+
+            if (!is_array($payload) || $payload === []) {
+                return ['state' => 'ambiguous', 'block_number' => null, 'reason' => 'Transaction lookup returned an empty payload'];
+            }
+
+            $blockNumber = $this->extractBlockNumber($payload);
+            $status      = strtolower((string) ($payload['status'] ?? ''));
+            $error       = strtolower((string) ($payload['error'] ?? ''));
+
+            if (!empty($payload['replacedByTxHash'])) {
+                return ['state' => 'dropped', 'block_number' => null, 'reason' => 'Transaction was replaced by a newer transaction'];
+            }
+
+            if (in_array($status, ['0x0', 'reverted', 'failed', 'false', '0'], true)) {
+                return ['state' => 'reverted', 'block_number' => $blockNumber, 'reason' => 'Transaction reverted on-chain'];
+            }
+
+            if (in_array($status, ['0x1', 'success', 'confirmed', 'true', '1'], true) || $blockNumber !== null) {
+                return ['state' => 'confirmed', 'block_number' => $blockNumber, 'reason' => null];
+            }
+
+            if (str_contains($error, 'reorg')) {
+                return ['state' => 'reorged', 'block_number' => null, 'reason' => 'Transaction was reorged out of the canonical chain'];
+            }
+
+            if (in_array($status, ['pending', 'submitted', 'broadcasted', 'queued'], true)) {
+                return ['state' => 'pending', 'block_number' => null, 'reason' => 'Transaction is still pending'];
+            }
+
+            return ['state' => 'ambiguous', 'block_number' => $blockNumber, 'reason' => 'Transaction status could not be classified by the provider'];
+        } catch (\Throwable $e) {
+            $reason = $e->getMessage();
+            $state  = str_contains(strtolower($reason), 'reorg') ? 'reorged' : 'ambiguous';
+
+            return ['state' => $state, 'block_number' => null, 'reason' => $reason];
+        }
+    }
+
     public function getTransactionBlock(string $chain, string $txHash): ?int
     {
         try {
-            if ($chain === 'TRC20') {
-                $tx = $this->getTronTransaction($txHash);
-                return (int) ($tx['blockNumber'] ?? 0) ?: null;
-            }
-
-            $effects = $this->getEvmTransaction($chain, $txHash);
-            foreach ($effects as $effect) {
-                if (!empty($effect['blockNumber'])) {
-                    return (int) $effect['blockNumber'];
-                }
-            }
-            return null;
-
+            return $this->inspectTransactionState($chain, $txHash)['block_number'] ?? null;
         } catch (\Exception $e) {
             Log::warning("getTransactionBlock failed for {$txHash}: " . $e->getMessage());
             return null;
         }
+    }
+
+    private function extractBlockNumber(array $payload): ?int
+    {
+        foreach (['blockNumber', 'block_number'] as $field) {
+            if (isset($payload[$field]) && $payload[$field] !== '') {
+                return (int) $payload[$field];
+            }
+        }
+
+        return null;
     }
 
     /**

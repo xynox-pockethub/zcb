@@ -12,7 +12,7 @@ class MerchantExchangeConfig extends Model
         // USDT → INR
         'usdt_to_inr_enabled', 'usdt_to_inr_rate_offset', 'usdt_to_inr_spread_pct',
         'usdt_to_inr_fee_type', 'usdt_to_inr_fee_percentage', 'usdt_to_inr_fee_fixed',
-        'usdt_to_inr_fee_deduct_from', 'usdt_to_inr_min_amount',
+        'usdt_to_inr_fee_deduct_from', 'usdt_to_inr_min_amount', 'usdt_to_inr_settlement_mode',
         // INR → USDT
         'inr_to_usdt_enabled', 'inr_to_usdt_rate_offset', 'inr_to_usdt_spread_pct',
         'inr_to_usdt_fee_type', 'inr_to_usdt_fee_percentage', 'inr_to_usdt_fee_fixed',
@@ -99,8 +99,6 @@ class MerchantExchangeConfig extends Model
     // All supported directions
     public const SUPPORTED_DIRECTIONS = [
         'usdt_to_inr', 'inr_to_usdt',
-        'bnb_to_inr',  'trx_to_inr',  'eth_to_inr',
-        'inr_to_bnb',  'inr_to_trx',  'inr_to_eth',
     ];
 
     public function merchant()
@@ -125,6 +123,9 @@ class MerchantExchangeConfig extends Model
             'fee_fixed'      => (string) ($this->{"{$prefix}_fee_fixed"} ?? '0'),
             'fee_deduct_from'=> $this->{"{$prefix}_fee_deduct_from"} ?? 'output',
             'min_amount'     => (string) ($this->{"{$prefix}_min_amount"} ?? '0'),
+            'settlement_mode'=> $direction === 'usdt_to_inr'
+                ? ($this->usdt_to_inr_settlement_mode ?? 'instant_pay')
+                : null,
         ];
     }
 

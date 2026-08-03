@@ -21,12 +21,12 @@ class WithdrawalRequest extends FormRequest
         $currency = strtoupper($this->input('currency', 'USDT'));
 
         $rules = [
-            'currency'    => ['required', 'in:USDT,INR'],
+            'currency'    => ['required', 'in:USDT,INR,BNB,TRX,ETH'],
             'amount'      => ['required', 'numeric', 'gt:0'],
             'two_fa_code' => ['required', 'string', 'size:6', 'regex:/^\d{6}$/'],
         ];
 
-        if ($currency === 'USDT') {
+        if (in_array($currency, ['USDT', 'BNB', 'TRX', 'ETH'], true)) {
             $rules['chain']                 = ['required', 'in:BEP20,TRC20,ERC20'];
             $rules['withdrawal_address_id'] = [
                 'required',
@@ -50,7 +50,7 @@ class WithdrawalRequest extends FormRequest
     {
         return [
             'currency.required'              => 'Currency is required',
-            'currency.in'                    => 'Currency must be USDT or INR',
+            'currency.in'                    => 'Currency must be USDT, INR, BNB, TRX, or ETH',
             'amount.required'                => 'Withdrawal amount is required',
             'amount.numeric'                 => 'Amount must be a valid number',
             'amount.gt'                      => 'Amount must be greater than zero',
@@ -100,8 +100,8 @@ class WithdrawalRequest extends FormRequest
                     return;
                 }
 
-                // USDT: validate address (both merchant types can withdraw USDT)
-                if ($currency === 'USDT') {
+                // On-chain withdrawals: validate the saved withdrawal address.
+                if (in_array($currency, ['USDT', 'BNB', 'TRX', 'ETH'], true)) {
                     $address = MerchantWithdrawalAddress::where('id', $this->input('withdrawal_address_id'))
                         ->where('merchant_id', $merchant->id)
                         ->first();

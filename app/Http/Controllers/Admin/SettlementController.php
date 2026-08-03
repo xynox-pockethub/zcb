@@ -11,6 +11,7 @@ use App\Models\PaymentOrder;
 use App\Models\SettlementWalletLedger;
 use App\Models\TreasuryLedger;
 use App\Models\TreasuryWallet;
+use App\Services\CreditQueueService;
 use App\Services\MoneyService;
 use App\Services\SettlementTimingService;
 use Illuminate\Http\JsonResponse;
@@ -23,7 +24,8 @@ use Illuminate\Support\Str;
 class SettlementController extends Controller
 {
     public function __construct(
-        private SettlementTimingService $settlementTimingService
+        private SettlementTimingService $settlementTimingService,
+        private CreditQueueService $creditQueueService
     ) {}
 
     // ═══════════════════════════════════════════════════════════
@@ -422,6 +424,173 @@ class SettlementController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Settlement hold applied successfully',
+        ]);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // BANK SETTLEMENT — Admin manually settles INR outside the payout wallet
+    // ═══════════════════════════════════════════════════════════
+
+    /**
+     * POST /admin/settlements/{batchId}/bank-settlement
+     *
+     * Placeholder for the bank-settlement workflow.
+     * The admin records a manual external-bank release and updates the
+     * settlement history without creating a payout-wallet entry.
+     */
+    public function bankSettlement(Request $request, string $batchId): JsonResponse
+    {
+        $request->validate([
+            'reason' => ['required', 'string', 'max:500'],
+            'bank_reference' => ['sometimes', 'string', 'max:255'],
+            // Optional freeform metadata to help reconcile external transfers
+            'bank_reference_type' => ['sometimes', 'string', 'max:100'],
+        ]);
+
+        $admin = $request->attributes->get('admin');
+
+        try {
+            DB::transaction(function () use ($batchId, $admin, $request) {
+                $batch = CreditBatch::where('uuid', $batchId)
+                    ->where('status', 'pending')
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($batch->currency !== 'INR') {
+                    abort(422, 'Bank settlement is currently only defined for INR batches.');
+                }
+
+                $batch->update([
+                    'status' => 'completed',
+                    'processed_at' => now(),
+                    'hold_status' => 'none',
+                    'hold_amount' => '0.000000',
+                    'released_amount' => $batch->total_amount,
+                ]);
+
+                Log::info('Bank settlement recorded', [
+                    'batch_id' => $batchId,
+                    'merchant_id' => $batch->merchant_id,
+                    'currency' => $batch->currency,
+                    'admin_id' => $admin->id,
+                    'reason' => $request->reason,
+                    'bank_reference' => $request->bank_reference ?? null,
+                    'bank_reference_type' => $request->bank_reference_type ?? null,
+                ]);
+            });
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error' => ['code' => 'NOT_FOUND', 'message' => 'Settlement batch not found or not pending'],
+            ], 404);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            return response()->json([
+                'success' => false,
+                'error' => ['code' => 'VALIDATION_ERROR', 'message' => $e->getMessage()],
+            ], $e->getStatusCode());
+        }
+
+        $admin->log('bank_settlement_recorded', [
+            'entity_type' => 'credit_batch',
+            'new_values' => [
+                'batch_id' => $batchId,
+                'reason' => $request->reason,
+                'bank_reference' => $request->bank_reference ?? null,
+                'bank_reference_type' => $request->bank_reference_type ?? null,
+            ],
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Bank settlement recorded. No payout wallet entry was created.',
+        ]);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // MANUAL RELEASE — Admin manually settles a pending manual batch
+    // ═══════════════════════════════════════════════════════════
+
+    /**
+     * POST /admin/settlements/{batchId}/manual-release
+     *
+     * Used for merchants whose settlement timing is set to `manual`.
+     * The admin explicitly approves the batch and triggers settlement
+     * into the payout wallet immediately.
+     */
+    public function manualReleaseSettlement(Request $request, string $batchId): JsonResponse
+    {
+        $request->validate([
+            'reason' => ['sometimes', 'string', 'max:500'],
+            // Optional: the admin can indicate a destination payout wallet placeholder id
+            'payout_wallet_id' => ['sometimes', 'string', 'max:255'],
+        ]);
+
+        $admin = $request->attributes->get('admin');
+
+        try {
+            DB::transaction(function () use ($batchId, $admin, $request) {
+                $batch = CreditBatch::where('uuid', $batchId)
+                    ->where('status', 'pending')
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($batch->timing_type !== 'manual') {
+                    abort(422, 'This batch is not configured for manual settlement release.');
+                }
+
+                // Optionally record the intended payout wallet in logs for audit. No DB schema change.
+                $releaseContext = [
+                    'admin_id' => $admin->id,
+                    'payout_wallet_id' => $request->payout_wallet_id ?? null,
+                    'reason' => $request->reason ?? null,
+                ];
+
+                // Persist release_context on the batch so downstream processing can observe it
+                $persistContext = [
+                    'released_by'     => $admin->id,
+                    'payout_wallet_id' => $request->payout_wallet_id ?? null,
+                    'reason'          => $request->reason ?? null,
+                    'released_at'     => now()->toIso8601String(),
+                ];
+
+                $batch->update([
+                    'batch_window' => now(),
+                    'release_context' => $persistContext,
+                ]);
+
+                // Process the batch (actual crediting to merchant settlement wallet)
+                $this->creditQueueService->processBatch($batch);
+
+                Log::info('Manual settlement release executed', array_merge([ 
+                    'batch_id' => $batchId,
+                    'merchant_id' => $batch->merchant_id,
+                    'currency' => $batch->currency,
+                ], $persistContext));
+            });
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return response()->json([
+                'success' => false,
+                'error' => ['code' => 'NOT_FOUND', 'message' => 'Settlement batch not found or not pending'],
+            ], 404);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            return response()->json([
+                'success' => false,
+                'error' => ['code' => 'VALIDATION_ERROR', 'message' => $e->getMessage()],
+            ], $e->getStatusCode());
+        }
+
+        $admin->log('manual_settlement_released', [
+            'entity_type' => 'credit_batch',
+            'new_values' => [
+                'batch_id' => $batchId,
+                'reason' => $request->reason ?? 'Manual admin release',
+                'payout_wallet_id' => $request->payout_wallet_id ?? null,
+            ],
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Manual settlement batch released into the payout wallet',
         ]);
     }
 
@@ -827,6 +996,7 @@ class SettlementController extends Controller
         $heldAmount = MoneyService::formatToDecimals($b->held_amount ?? '0', $precision);
         $totalAmount= MoneyService::formatToDecimals($b->total_amount, $precision);
         $netAmount  = MoneyService::sub($totalAmount, $heldAmount, $precision);
+        $settlementMode = $this->normalizeSettlementMode($b->timing_type);
 
         $data = [
             'id'               => $b->uuid,
@@ -836,6 +1006,8 @@ class SettlementController extends Controller
             ],
             'currency'         => $b->currency,
             'timing_type'      => $b->timing_type,
+            'settlement_mode'  => $settlementMode,
+            'ui_contract'      => $this->buildBatchUiContract($b, $settlementMode),
             'payment_count'    => (int) $b->payment_count,
             'total_amount'     => $totalAmount,
             'held_amount'      => $heldAmount,
@@ -858,6 +1030,55 @@ class SettlementController extends Controller
         }
 
         return $data;
+    }
+
+    private function normalizeSettlementMode(?string $timingType): string
+    {
+        return match ($timingType) {
+            'manual' => 'manual_release',
+            'instant', 'hourly', 'daily', 'weekly' => 'auto_payout',
+            default => 'auto_payout',
+        };
+    }
+
+    private function buildBatchUiContract(CreditBatch $batch, string $settlementMode): array
+    {
+        $baseEndpoint = '/admin/settlements/' . $batch->uuid;
+
+        $actions = [
+            'bank_settlement' => [
+                'type'      => 'bank_settlement',
+                'route'     => route('admin.settlements.bank-settlement', ['batchId' => $batch->uuid]),
+                'payload'   => [
+                    'type'          => 'bank_settlement',
+                    'reason'        => 'string',
+                    'bank_reference'=> 'string',
+                    'settlement_id' => $batch->uuid,
+                ],
+            ],
+        ];
+
+        if ($settlementMode === 'manual_release') {
+            $actions['manual_release'] = [
+                'type'    => 'manual_release',
+                'route'   => route('admin.settlements.manual-release', ['batchId' => $batch->uuid]),
+                'payload' => [
+                    'type'               => 'manual_release',
+                    'payout_wallet_id'   => 'string',
+                    'reason'             => 'string',
+                    'settlement_id'      => $batch->uuid,
+                ],
+            ];
+        }
+
+        return [
+            'mode'               => $settlementMode,
+            'base_route'         => $baseEndpoint,
+            'payout_destination' => $settlementMode === 'manual_release'
+                ? 'payout_wallet_placeholder'
+                : 'payout_wallet_placeholder',
+            'actions'            => $actions,
+        ];
     }
 
     /**
